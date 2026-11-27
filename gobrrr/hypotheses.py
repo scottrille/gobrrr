@@ -163,11 +163,12 @@ def run_study(
     """
     record = get(con, hypothesis_id) if hypothesis_id is not None else None
     sql = sql or (record["trigger_sql"] if record else None)
-    horizon = horizon or (record["horizon"] if record else None)
+    if horizon is None and record:
+        horizon = record["horizon"]
     entry = entry or (str(record["entry"]) if record else "next_open")
     if not sql:
         raise HypothesisError("nothing to study: give a signal query, or set the trigger_sql")
-    if not horizon:
+    if horizon is None:
         raise HypothesisError("a study needs a horizon")
 
     holdout = (

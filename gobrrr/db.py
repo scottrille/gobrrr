@@ -125,6 +125,49 @@ MIGRATIONS = [
     );
     CREATE INDEX studies_hypothesis ON studies (hypothesis_id, id);
     """,
+    """
+    -- The simulated book. One row per bet; no real order is ever placed.
+    CREATE TABLE bets (
+        id INTEGER PRIMARY KEY,
+        hypothesis_id INTEGER NOT NULL REFERENCES hypotheses(id),
+        symbol TEXT NOT NULL,
+        -- long | short
+        side TEXT NOT NULL,
+        -- Virtual dollars. Fixed per bet so hypotheses can be compared.
+        notional REAL NOT NULL,
+        -- Trading sessions to hold.
+        horizon INTEGER NOT NULL,
+        -- next_open | close: which price the bet fills at, the first one after placed_at.
+        entry TEXT NOT NULL,
+        -- agent | human | trigger
+        origin TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        event_ids TEXT NOT NULL DEFAULT '[]',
+        -- For bets placed by a hypothesis's trigger query: the signal row's date.
+        signal_date TEXT,
+        -- pending | open | closed | cancelled
+        status TEXT NOT NULL DEFAULT 'pending',
+        placed_at TEXT NOT NULL,
+        entry_date TEXT,
+        entry_price REAL,
+        bench_entry REAL,
+        close_requested_at TEXT,
+        exit_date TEXT,
+        exit_price REAL,
+        bench_exit REAL,
+        -- Signed by side: positive means the bet made money.
+        ret REAL,
+        -- ret minus the benchmark's signed return over the same span.
+        excess REAL,
+        pnl REAL,
+        note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX bets_hypothesis ON bets (hypothesis_id, id);
+    CREATE INDEX bets_status ON bets (status);
+    -- A trigger places at most one bet per signal row, however often it runs.
+    CREATE UNIQUE INDEX bets_signal ON bets (hypothesis_id, symbol, side, signal_date)
+        WHERE signal_date IS NOT NULL;
+    """,
 ]
 
 
@@ -176,7 +219,7 @@ def rows(con: sqlite3.Connection, sql: str, *params: Any) -> list[dict[str, Any]
     return [decode(row) for row in con.execute(sql, params).fetchall()]
 
 
-JSON_COLUMNS = {"config", "symbols", "data", "result"}
+JSON_COLUMNS = {"config", "symbols", "data", "result", "event_ids"}
 
 
 def decode(row: sqlite3.Row) -> dict[str, Any]:

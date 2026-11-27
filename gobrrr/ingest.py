@@ -471,6 +471,21 @@ def build_prices() -> dict[str, int]:
         p.universe,
     )
 
+    # The latest trading day whose bars are complete. A day fetched mid-session has a real
+    # open but a provisional close, so the book may fill opens on it but not closes.
+    final_through = None
+    for (day,) in con.execute("SELECT date FROM calendar ORDER BY date DESC").fetchall():
+        raw = _raw_file(p, bench_ex, day)
+        if raw.exists() and _is_final(raw, day):
+            final_through = day.isoformat()
+            break
+    _write_atomic(
+        p.build_info,
+        json.dumps(
+            {"built_at": datetime.now(UTC).isoformat(), "final_through": final_through}
+        ).encode(),
+    )
+
     counts = {
         "trading_days": days[0],
         "price_rows": _count(con, p.prices),
