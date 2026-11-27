@@ -38,6 +38,9 @@ MAX_BODY_BYTES = 64 * 1024
 MUTATION_HEADER = "x-gobrrr"
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "[::1]")
 WEB_DIST = ROOT / "web" / "dist"
+# Which program runs as the agent decides what code executes on this machine. It is the one
+# setting that would turn any bug in the web UI into running a program, so the web cannot set it.
+CLI_ONLY_SETTINGS = frozenset({"agent.claude_bin"})
 
 DOMAIN_ERRORS = (
     book.BookError,
@@ -61,9 +64,10 @@ class Guard:
             await self.app(scope, receive, send)
             return
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
-        host = headers.get("host", "")
-        name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-        if name not in LOCAL_HOSTS:
+        if sum(1 for k, _ in scope["headers"] if k.lower() == b"host") != 1:
+            await _reject(send, 403, "requests must be addressed to localhost")
+            return
+        if not _is_local(headers.get("host", "")):
             await _reject(send, 403, "requests must be addressed to localhost")
             return
         if scope["method"] not in ("GET", "HEAD", "OPTIONS"):
@@ -81,7 +85,32 @@ class Guard:
             # No CORS: a preflight is answered without any permission headers.
             await _reject(send, 403, "cross-origin requests are not allowed")
             return
-        await self.app(scope, receive, send)
+
+        async def send_with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                extra = [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"referrer-policy", b"no-referrer"),
+                    # The UI loads nothing from anywhere else and runs no inline script.
+                    (
+                        b"content-security-policy",
+                        b"default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                        b"img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; "
+                        b"form-action 'none'",
+                    ),
+                ]
+                message = {**message, "headers": [*message.get("headers", []), *extra]}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+def _is_local(host: str) -> bool:
+    """True if a Host header names this machine, with nothing but a numeric port after it."""
+    name, sep, port = host.rpartition(":")
+    if not sep or host.endswith("]"):
+        return host in LOCAL_HOSTS
+    return name in LOCAL_HOSTS and port.isdigit()
 
 
 async def _reject(send: Send, status: int, message: str) -> None:
@@ -217,7 +246,10 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
             "agent": _agent_state(state),
         }
         if not market_ready():
-            result["hypotheses"] = hypotheses.listing(state)
+            backtests = _backtests(state)
+            result["hypotheses"] = [
+                {**row, "backtest": backtests.get(row["id"])} for row in hypotheses.listing(state)
+            ]
             return result
         con = duck()
         try:
@@ -234,7 +266,9 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
             cards = {card["id"]: card for card in book.scorecard(state, con)}
         finally:
             con.close()
+        backtests = _backtests(state)
         for row in hypotheses.listing(state):
+            row["backtest"] = backtests.get(row["id"])
             row.update(
                 {k: cards[row["id"]][k] for k in ("forward", "open", "pending", "closed")}
                 | {
@@ -244,6 +278,22 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
             )
             result["hypotheses"].append(row)
         return result
+
+    def _backtests(state) -> dict[int, dict[str, Any]]:
+        """In-sample and held-out results of each hypothesis's latest study of its current
+        definition, for the evidence strip."""
+        found: dict[int, dict[str, Any]] = {}
+        for row in db.rows(
+            state,
+            "SELECT s.hypothesis_id, s.result FROM studies s JOIN hypotheses h "
+            "ON h.id = s.hypothesis_id AND s.signal_sql = h.trigger_sql "
+            "AND s.horizon = h.horizon AND s.entry = h.entry ORDER BY s.id",
+        ):
+            found[row["hypothesis_id"]] = {
+                "in_sample": row["result"]["in_sample"],
+                "out_of_sample": row["result"]["out_of_sample"],
+            }
+        return found
 
     def _agent_state(state) -> dict[str, Any]:
         running = db.rows(
@@ -264,13 +314,16 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
     def hypothesis(hypothesis_id: int) -> dict[str, Any]:
         state = db.connect()
         record = hypotheses.detail(state, _id(hypothesis_id))
-        record["bets"] = []
+        record["bets"], record["forward"] = [], None
         if market_ready():
             con = duck()
             try:
                 record["bets"] = [
                     b for b in book.positions(state, con) if b["hypothesis_id"] == hypothesis_id
                 ]
+                record["forward"] = next(
+                    c["forward"] for c in book.scorecard(state, con) if c["id"] == hypothesis_id
+                )
             finally:
                 con.close()
         return record
@@ -471,11 +524,14 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
             "settings": [
                 {"key": key, "value": settings.get(state, key), "default": default}
                 for key, default in settings.DEFAULTS.items()
+                if key not in CLI_ONLY_SETTINGS
             ]
         }
 
     @app.post("/api/settings")
     def set_setting(body: SettingChange) -> dict[str, Any]:
+        if body.key in CLI_ONLY_SETTINGS:
+            raise ValueError(f"{body.key} can only be changed with `brrr config`")
         value = settings.parse(body.key, body.value)
         db.set_setting(db.connect(), body.key, value)
         return {"key": body.key, "value": value}

@@ -38,7 +38,46 @@ def test_requests_for_another_host_are_refused(client, host):
     assert response.status_code == 403
 
 
-@pytest.mark.parametrize("host", ["localhost", "localhost:8377", "127.0.0.1:8377", "[::1]:8377"])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost:evil.example",
+        "localhost:@evil.example",
+        "127.0.0.1:80@evil.example",
+        "localhost:",
+    ],
+)
+def test_host_port_must_be_a_number(client, host):
+    assert client.get("/api/overview", headers={"Host": host}).status_code == 403
+
+
+def test_two_host_headers_are_refused(client):
+    response = client.get(
+        "/api/overview", headers=[("Host", "evil.example"), ("Host", "localhost")]
+    )
+    assert response.status_code == 403
+
+
+def test_responses_carry_protective_headers(client):
+    for path in ("/api/overview", "/api/nope", "/"):
+        headers = client.get(path).headers
+        assert headers["x-content-type-options"] == "nosniff"
+        assert "default-src 'self'" in headers["content-security-policy"]
+        assert "frame-ancestors 'none'" in headers["content-security-policy"]
+
+
+def test_the_agent_program_cannot_be_set_over_http(client):
+    """It decides what runs on this machine, so no web page, ours included, may change it."""
+    refused = post(client, "/api/settings", {"key": "agent.claude_bin", "value": "/tmp/evil"})
+    assert refused.status_code == 400 and "brrr config" in refused.json()["error"]
+    assert db.get_setting(db.connect(), "agent.claude_bin") is None
+    keys = [s["key"] for s in client.get("/api/settings").json()["settings"]]
+    assert "agent.claude_bin" not in keys and "agent.model" in keys
+
+
+@pytest.mark.parametrize(
+    "host", ["localhost", "localhost:8377", "127.0.0.1:8377", "[::1]:8377", "[::1]"]
+)
 def test_local_hosts_are_served(client, host):
     assert client.get("/api/overview", headers={"Host": host}).status_code == 200
 
@@ -168,6 +207,8 @@ def test_hypothesis_study_and_bet_flow(client, market_data):
         1,
     )
     assert card["forward"] == {"trades": 0, "dates": 0}
+    assert card["backtest"]["out_of_sample"]["trades"] == 5
+    assert detail["forward"] == {"trades": 0, "dates": 0}
 
 
 def test_validation_errors_are_readable(client):
@@ -256,6 +297,9 @@ def test_requests_and_settings(client):
         post(client, "/api/settings", {"key": "agent.enabled", "value": "yes"}).status_code == 400
     )
     assert post(client, "/api/settings", {"key": "nope", "value": "1"}).status_code == 400
+    for bad in ("inf", "nan", "0", "-5"):
+        change = {"key": "agent.timeout_minutes", "value": bad}
+        assert post(client, "/api/settings", change).status_code == 400
     values = {s["key"]: s["value"] for s in client.get("/api/settings").json()["settings"]}
     assert values["agent.enabled"] is True and values["agent.cycle_minutes"] == 120
 

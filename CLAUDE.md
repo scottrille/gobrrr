@@ -109,6 +109,14 @@ A hypothesis that looks good on history has proved very little. These rules are 
   time, or a future one, the fetch time is used.
 - **Prefer a registry row to new machinery.** Adding a signal source, a metric or a view
   should mean adding an entry, not forking the code path.
+- **The API trusts only its own UI.** It binds to the loopback address. Every request must
+  name localhost in its Host header, and every change must carry the `X-Gobrrr` header and
+  JSON. `test_every_mutating_route_needs_the_header_and_json` holds all routes to this, so a
+  new route is covered without anyone remembering. No CORS, ever.
+- **What runs as the agent is set from the command line only** (`agent.claude_bin`). The API
+  refuses to change it, so a bug in the web UI cannot become running a program.
+- **A test must not be able to start a real server or other long-running process.** Patch the
+  thing that would start it. A check that is removed should make its test fail, not hang.
 - PRs that add an HTTP endpoint or parse outside input get a `/security-review` pass first,
   and the PR body says what it found.
 
@@ -130,6 +138,7 @@ gobrrr/tools.py    the agent's whole reach: typed functions, nothing else
 gobrrr/mcp_server.py  exposes those tools to the agent over MCP
 gobrrr/agent.py    runs the agent (headless claude), boxed in, one run at a time
 agent/PLAYBOOK.md  the agent's standing instructions
+gobrrr/api.py      the HTTP API for the web UI: loopback only, guarded against other sites
 gobrrr/scheduler.py  runs sources, price refreshes, settlement and agent cycles on a clock
 gobrrr/settings.py   owner-changeable settings and their defaults
 gobrrr/cli.py      the `brrr` command
