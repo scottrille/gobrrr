@@ -5,6 +5,7 @@ The agent has no tool that writes these.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from typing import Any
 
@@ -44,6 +45,8 @@ def parse(key: str, text: str) -> Any:
         return text.lower() == "true"
     if isinstance(default, int):
         value = float(text)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("expected a number above zero")
         return int(value) if value.is_integer() else value
     if key == "schedule.market_times":
         parse_times(text)

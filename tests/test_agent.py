@@ -1,53 +1,12 @@
 import asyncio
 import json
 import os
-import stat
-import sys
 from datetime import UTC, datetime
 
 import httpx
 import pytest
 
 from gobrrr import agent, book, cli, db, hypotheses, market, mcp_server, sources, tools
-
-FAKE_CLAUDE = r'''#!{python}
-"""Stands in for the claude CLI: records how it was called and replays a canned stream."""
-import json, os, sys, time
-record = os.environ["FAKE_RECORD"]
-json.dump({{"argv": sys.argv[1:], "stdin": sys.stdin.read(),
-           "env": {{k: v for k, v in os.environ.items() if "KEY" in k}}}}, open(record, "w"))
-mode = os.environ.get("FAKE_MODE", "ok")
-def emit(obj): print(json.dumps(obj), flush=True)
-emit({{"type": "system", "subtype": "init", "session_id": "sess-1"}})
-if mode == "hang":
-    time.sleep(60)
-if mode == "crash":
-    sys.stderr.write("boom: not logged in\n"); sys.exit(3)
-print("this line is not json", flush=True)
-emit({{"type": "assistant", "message": {{"content": [
-    {{"type": "tool_use", "name": "mcp__gobrrr__status", "input": {{}}}},
-    {{"type": "text", "text": "thinking"}},
-    {{"type": "tool_use", "name": "WebSearch", "input": {{}}}}]}}}})
-if mode == "refused":
-    emit({{"type": "result", "is_error": True, "result": "usage limit reached", "num_turns": 1}})
-    sys.exit(1)
-emit({{"type": "result", "is_error": False, "result": "All done.", "num_turns": 3,
-      "total_cost_usd": 0.42}})
-'''
-
-
-@pytest.fixture
-def fake_claude(var, tmp_path, monkeypatch):
-    """Point the runner at a stand-in for the claude CLI. Returns a reader for its record."""
-    script = tmp_path / "fake-claude"
-    script.write_text(FAKE_CLAUDE.format(python=sys.executable))
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
-    record = tmp_path / "record.json"
-    monkeypatch.setenv("FAKE_RECORD", str(record))
-    monkeypatch.delenv("FAKE_MODE", raising=False)
-    db.set_setting(db.connect(), "agent.claude_bin", str(script))
-    return lambda: json.loads(record.read_text())
-
 
 # -------------------------------------------------------------------- the runner
 
