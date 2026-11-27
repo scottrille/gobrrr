@@ -245,3 +245,18 @@ def test_market_reports_unbuilt_data(var):
 def test_build_without_quotes_is_a_clear_error(var):
     with pytest.raises(RuntimeError, match="no compiled quotes"):
         ingest.build_prices()
+
+
+def test_built_files_cannot_be_overwritten_through_the_query_sandbox(var):
+    build_fixture(var)
+    built = [var.prices, var.calendar, var.universe, var.applied_splits]
+    before = [path.read_bytes() for path in built]
+    con = market.connect()
+    for path in built:
+        assert not os.access(path, os.W_OK)
+        # The allow-list alone would permit this write; the read-only file is what stops it.
+        with pytest.raises(Exception, match="(?i)permission|cannot open|read-only|denied"):
+            con.execute(f"COPY (SELECT 1 AS x) TO '{path}' (FORMAT parquet, USE_TMP_FILE false)")
+    assert [path.read_bytes() for path in built] == before
+    # A rebuild still replaces them.
+    assert ingest.build_prices()["trading_days"] == 4

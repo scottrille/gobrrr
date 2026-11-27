@@ -3,9 +3,14 @@
 Each caller gets its own in-memory DuckDB, so any number of processes can read at once
 while a rebuild swaps the parquet files atomically.
 
-The connection is sandboxed: it can read the built parquet files and nothing else on disk,
-cannot write files, load extensions or change its own settings. Queries come from the
-agent, which reads untrusted text, so a query is treated as untrusted too.
+Queries come from the agent, which reads untrusted text, so a query is treated as untrusted
+too. Two layers keep one from doing harm:
+
+1. `single_select` accepts exactly one parsed SELECT statement. Untrusted SQL must go through
+   it (as `query` and `study.trades_for` do), never straight to `con.execute`.
+2. The connection is sandboxed: it can open the built parquet files and nothing else on
+   disk, cannot load extensions and cannot change its own settings. DuckDB's allow-list
+   grants writing as well as reading, so the build also makes those files read-only.
 
 Views and tables:
     prices         exchange, symbol, date, open, high, low, close, volume (split adjusted),
@@ -39,6 +44,25 @@ from gobrrr.config import INDEX_EXCHANGE, US_EXCHANGES, paths
 
 NEW_YORK = ZoneInfo("America/New_York")
 MARKET_OPEN = time(9, 30)
+
+
+class QueryError(ValueError):
+    pass
+
+
+def single_select(sql: str) -> str:
+    """Return the text of the one SELECT statement in `sql`, or raise QueryError.
+
+    This is what stops a query from carrying a second statement (a COPY, a CREATE OR REPLACE
+    VIEW over the price tables) behind the SELECT it claims to be.
+    """
+    try:
+        statements = duckdb.extract_statements(sql)
+    except duckdb.Error as exc:
+        raise QueryError(f"could not parse query: {exc}") from None
+    if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
+        raise QueryError("exactly one SELECT statement is allowed")
+    return statements[0].query.strip().rstrip(";").strip()
 
 
 def known_date(occurred_at: datetime) -> str:
@@ -133,6 +157,10 @@ def connect(state: bool = True) -> duckdb.DuckDBPyConnection:
     # Sandbox. Order matters: the allow-list must be set before external access is cut off.
     allowed = ", ".join("'" + str(path).replace("'", "''") + "'" for path in files.values())
     con.execute(f"SET allowed_paths = [{allowed}]")
+    # DuckDB always allows its temp directory. Keep that inside var/, not the working directory.
+    con.execute(
+        f"SET temp_directory = '{str(p.var / 'tmp' / 'duckdb').replace(chr(39), chr(39) * 2)}'"
+    )
     con.execute("SET enable_external_access = false")
     con.execute("SET lock_configuration = true")
     return con
@@ -141,10 +169,11 @@ def connect(state: bool = True) -> duckdb.DuckDBPyConnection:
 def query(
     sql: str, params: list[Any] | None = None, state: bool = True
 ) -> tuple[list[str], list[tuple[Any, ...]]]:
-    """Run one query and return (column names, rows)."""
+    """Run one SELECT and return (column names, rows). Raises QueryError for anything else."""
+    statement = single_select(sql)
     con = connect(state=state)
     try:
-        cursor = con.execute(sql, params or [])
+        cursor = con.execute(statement, params or [])
         columns = [d[0] for d in cursor.description or []]
         return columns, cursor.fetchall()
     finally:

@@ -30,6 +30,7 @@ from typing import Any
 
 import duckdb
 
+from gobrrr import market
 from gobrrr.config import BENCHMARK
 
 ENTRIES = ("next_open", "close")
@@ -89,13 +90,14 @@ def trades_for(
         raise StudyError(f"entry must be one of {', '.join(ENTRIES)}")
     if not 1 <= horizon <= MAX_HORIZON:
         raise StudyError(f"horizon must be between 1 and {MAX_HORIZON} trading days")
-    sql = sql.strip().rstrip(";").strip()
-    if not sql:
+    if not sql.strip():
         raise StudyError("the signal query is empty")
     try:
-        # Wrapping in a subquery means only a single SELECT can run.
-        columns = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM ({sql})").fetchall()]
-    except duckdb.Error as exc:
+        # One parsed SELECT only. Without this a query could close the wrapping parenthesis
+        # itself and run further statements, such as replacing the price views.
+        sql = market.single_select(sql)
+        columns = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM (\n{sql}\n)").fetchall()]
+    except (duckdb.Error, market.QueryError) as exc:
         raise StudyError(f"signal query failed: {exc}") from None
     lower = {c.lower() for c in columns}
     if not {"date", "symbol"} <= lower:
@@ -107,7 +109,7 @@ def trades_for(
             CREATE OR REPLACE TEMP TABLE _signals AS
             SELECT DISTINCT CAST(date AS DATE) AS date, upper(CAST(symbol AS VARCHAR)) AS symbol,
                    {side} AS side
-            FROM ({sql}) WHERE date IS NOT NULL AND symbol IS NOT NULL
+            FROM (\n{sql}\n) WHERE date IS NOT NULL AND symbol IS NOT NULL
             """
         )
     except duckdb.Error as exc:

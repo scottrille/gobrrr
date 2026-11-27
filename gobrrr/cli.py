@@ -105,7 +105,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_sql(args: argparse.Namespace) -> int:
     try:
         columns, rows = market.query(args.query)
-    except (duckdb.Error, RuntimeError) as exc:
+    except (duckdb.Error, RuntimeError, market.QueryError) as exc:
         return _fail(exc)
     _print_table(columns, rows[: args.limit])
     if len(rows) > args.limit:

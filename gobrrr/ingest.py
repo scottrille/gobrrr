@@ -484,6 +484,9 @@ def build_prices() -> dict[str, int]:
 def _copy(con: duckdb.DuckDBPyConnection, query: str, out: Path) -> None:
     tmp = out.with_name(out.name + ".tmp")
     con.execute(f"COPY ({query}) TO '{tmp}' (FORMAT parquet)")
+    # Read-only: the query sandbox allow-lists these files, and DuckDB's allow-list would
+    # otherwise let a query overwrite them in place. A rebuild replaces the file whole.
+    tmp.chmod(0o444)
     os.replace(tmp, out)
 
 

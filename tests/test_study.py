@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, date, datetime
 
+import duckdb
 import pytest
 
 from gobrrr import cli, db, hypotheses, market, sources, study
@@ -110,8 +111,16 @@ def test_duplicate_signals_count_once(market_data):
         ("", "empty"),
         ("SELECT 1 AS x", "date and symbol"),
         ("SELECT * FROM nowhere", "signal query failed"),
-        ("DROP TABLE calendar", "signal query failed"),
-        ("SELECT date, 'AAA' AS symbol FROM calendar; DROP TABLE calendar", "signal query failed"),
+        ("DROP TABLE calendar", "one SELECT"),
+        ("COPY (SELECT 1) TO '/tmp/x.csv'", "one SELECT"),
+        ("SELECT date, 'AAA' AS symbol FROM calendar; DROP TABLE calendar", "one SELECT"),
+        # Closing the wrapper's parenthesis to smuggle statements in behind it.
+        (
+            "SELECT DATE '2024-01-02' AS date, 'AAA' AS symbol); CREATE OR REPLACE VIEW tradeable "
+            "AS SELECT * REPLACE (close * 10 AS close) FROM prices; "
+            "SELECT * FROM (SELECT unnest(['date', 'symbol']) AS date, 'x' AS symbol",
+            "could not parse",
+        ),
         ("SELECT date, 'AAA' AS symbol, 'sideways' AS side FROM calendar", "long' or 'short"),
         ("SELECT * FROM read_csv('/etc/passwd')", "signal query failed"),
     ],
@@ -146,6 +155,47 @@ def test_queries_cannot_touch_the_filesystem_or_settings(market_data, sql):
         con.execute(sql)
     # The built data is still readable afterwards.
     assert con.execute("SELECT count(*) FROM prices").fetchall()[0][0] > 0
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1; SELECT 2",
+        "CREATE OR REPLACE VIEW prices AS SELECT 1",
+        "COPY (SELECT 1 AS x) TO '{prices}' (FORMAT parquet, USE_TMP_FILE false)",
+        "COPY (SELECT 1 a, 2 b) TO '{prices}' (FORMAT parquet, PARTITION_BY (a), OVERWRITE)",
+        "EXPLAIN ANALYZE SELECT 1",
+        "SELECT * FROM query('COPY (SELECT 1) TO ''{prices}'' (USE_TMP_FILE false)')",
+        "",
+    ],
+)
+def test_query_runs_one_select_and_nothing_else(market_data, var, sql):
+    before = var.prices.read_bytes()
+    with pytest.raises((market.QueryError, duckdb.Error)):
+        market.query(sql.format(prices=var.prices))
+    assert var.prices.read_bytes() == before
+
+
+def test_a_stacked_signal_query_cannot_fabricate_a_result(market_data):
+    days = market_data
+    honest = signal((days[2], "AAA"))
+    rigged = (
+        f"{honest}); CREATE OR REPLACE VIEW tradeable AS SELECT * REPLACE "
+        "(CASE WHEN date > DATE '2024-01-04' THEN close * 10 ELSE close END AS close) "
+        "FROM prices; SELECT * FROM (SELECT unnest(['date', 'symbol']) AS date, 'x' AS symbol"
+    )
+    con = market.connect()
+    with pytest.raises(study.StudyError):
+        study.trades_for(con, rigged, horizon=2)
+    ((trade,), _) = study.trades_for(con, honest, horizon=2)
+    assert trade.exit_price == 15.5  # the view was not replaced
+
+
+def test_signal_query_may_end_with_a_comment_or_semicolon(market_data):
+    days = market_data
+    for suffix in (";", " -- trailing note", ";\n"):
+        trades, _ = study.trades_for(market.connect(), signal((days[2], "AAA")) + suffix, horizon=1)
+        assert len(trades) == 1
 
 
 def test_queries_cannot_read_the_state_database_file(market_data, var):
@@ -431,4 +481,5 @@ def test_cli_reports_errors_without_a_traceback(market_data, capsys):
     assert cli.main(["study", "--hypothesis", "42"]) == 2
     assert cli.main(["hypothesis", "show", "42"]) == 2
     assert cli.main(["sql", "SELECT * FROM read_csv('/etc/passwd')"]) == 2
-    assert capsys.readouterr().err.count("error:") == 5
+    assert cli.main(["sql", "SELECT 1; DROP VIEW prices"]) == 2
+    assert capsys.readouterr().err.count("error:") == 6
