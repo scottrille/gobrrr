@@ -190,6 +190,24 @@ def test_a_half_day_close_is_set_at_one_oclock(var):
     assert book.close_time(days[1]).astimezone(market.NEW_YORK).hour == 16
 
 
+def test_a_bet_on_the_benchmark_matches_the_backtest_measure(var):
+    days = trading_days(6)
+    closes = [100.0]
+    for i in range(1, 6):
+        closes.append(closes[-1] * (1.05 if i == 3 else 1.01))
+    write_prices(var, [("AMEX", "SPY", d, closes[i], closes[i]) for i, d in enumerate(days)])
+    state, duck = db.connect(), market.connect()
+    hid = active_hypothesis(state, horizon=1, entry="close")
+    bet_id = book.place(state, duck, hid, "SPY", "long", "x", now=ny(days[2], 12))
+    book.settle(state, duck)
+    sql = f"SELECT DATE '{days[2]}' AS date, 'SPY' AS symbol"
+    ((trade,), _) = study.trades_for(duck, sql, horizon=1, entry="close")
+    row = bet(state, bet_id)
+    assert row["ret"] == pytest.approx(trade.ret) == pytest.approx(0.05)
+    assert row["excess"] == pytest.approx(trade.excess)
+    assert row["excess"] != 0
+
+
 # -------------------------------------------------------------------- early close
 
 
@@ -257,6 +275,53 @@ def test_a_missing_price_is_waited_for_before_giving_up(var):
     bet_id = book.place(state, duck, hid, "GONE", "long", "x", now=ny(days[4], 17))
     assert book.settle(state, duck) == {"filled": 0, "closed": 0, "cancelled": 0}
     assert bet(state, bet_id)["status"] == "pending"
+
+
+def test_a_bet_held_across_a_suspected_split_is_voided_not_scored(var):
+    days = trading_days(8)
+    rows = [("AMEX", "SPY", d, 100.0, 100.0) for d in days]
+    rows += [
+        ("NYSE", "AAA", d, 100.0 if i < 4 else 50.0, 100.0 if i < 4 else 50.0)
+        for i, d in enumerate(days)
+    ]
+    write_prices(var, rows, gaps=[("AAA", days[4])])
+    state, duck = db.connect(), market.connect()
+    hid = active_hypothesis(state, horizon=3)
+    across = book.place(state, duck, hid, "AAA", "long", "x", now=ny(days[1], 12))
+    after = book.place(state, duck, hid, "AAA", "short", "x", now=ny(days[3], 17))
+    assert book.settle(state, duck) == {"filled": 2, "closed": 1, "cancelled": 1}
+    voided = bet(state, across)
+    assert voided["status"] == "cancelled" and voided["pnl"] is None
+    assert f"suspected unlisted split on {days[4]}" in voided["note"]
+    # Entered at the open of the gap day itself: the jump was before it, so it is scored.
+    assert bet(state, after)["status"] == "closed"
+    assert bet(state, after)["ret"] == pytest.approx(0.0)
+    assert book.summary(state, duck)["realized_pnl"] == pytest.approx(0.0)
+
+
+def test_a_split_listed_after_entry_does_not_distort_the_return(var):
+    days = trading_days(8)
+    spy = [("AMEX", "SPY", d, 100.0, 100.0) for d in days]
+    before = [("NYSE", "AAA", d, 300.0, 300.0) for d in days[:4]]
+    write_prices(var, spy + before)
+    state = db.connect()
+    hid = active_hypothesis(state, horizon=5)
+    bet_id = book.place(state, market.connect(), hid, "AAA", "long", "x", now=ny(days[0], 12))
+    book.settle(state, market.connect())
+    assert bet(state, bet_id)["entry_price"] == 300.0
+
+    # A 3-for-1 split happens and is listed: the rebuild divides all earlier prices by 3.
+    # The stock itself rose 10 percent, from 100 to 110 in new shares.
+    after = [("NYSE", "AAA", d, 100.0, 100.0) for d in days[:4]]
+    after += [("NYSE", "AAA", d, 110.0, 110.0) for d in days[4:]]
+    write_prices(var, spy + after)
+    duck = market.connect()
+    (open_bet,) = book.positions(state, duck, "open")
+    assert open_bet["unrealized_ret"] == pytest.approx(0.10)
+    book.settle(state, duck)
+    row = bet(state, bet_id)
+    assert row["ret"] == pytest.approx(0.10)  # not 110 / 300 - 1
+    assert (row["entry_price"], row["exit_price"]) == (100.0, 110.0)
 
 
 # ----------------------------------------------------------------------- triggers

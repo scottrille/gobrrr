@@ -260,3 +260,71 @@ def test_built_files_cannot_be_overwritten_through_the_query_sandbox(var):
     assert [path.read_bytes() for path in built] == before
     # A rebuild still replaces them.
     assert ingest.build_prices()["trading_days"] == 4
+
+
+@pytest.mark.parametrize(
+    ("ratio", "volume_ratio", "expected"),
+    [
+        # Real cases from the 2016-2026 history.
+        (0.3177, 3.86, 1 / 3),  # SOXX 2026-11-05, a 3-for-1 the source never listed
+        (0.5023, 1.33, 0.5),  # XLK 2025-12-05, 2-for-1
+        (0.5004, 2.43, 0.5),  # IJT 2020-10-19
+        (4.177, 0.3, 4.0),  # QID 2026-11-19, a 1-for-4 reverse split
+        (0.4975, 10.16, None),  # XENE 2017-03-24: halved on ten times the volume, a crash
+        (0.5137, 127.57, None),  # PRAX 2023-03-03: a crash
+        (0.40, 2.0, None),  # not near any whole ratio
+        (2.4003, 78.6, None),  # INSM 2017-09-05: a real spike
+        # Known limit: a real doubling on ordinary volume cannot be told from a reverse split.
+        (1.979, 0.86, 2.0),  # GME 2021-01-29
+        (0.5, None, 0.5),  # no volume to go on
+        (0.0, 1.0, None),
+    ],
+)
+def test_looks_like_split(ratio, volume_ratio, expected):
+    assert ingest.looks_like_split(ratio, volume_ratio) == (
+        None if expected is None else pytest.approx(expected)
+    )
+
+
+def gap_fixture(var):
+    """Six sessions with an unlisted split, a crash, and a symbol filed under two exchanges."""
+    days = [f"2024-01-0{d}" for d in (2, 3, 4, 5)] + ["2024-01-08", "2024-01-09"]
+    quotes = {}
+    for i, day in enumerate(days):
+        late = i >= 3
+        quotes[("AMEX", day)] = [quote("SPY", day, 500, volume=80e6)]
+        quotes[("NYSE", day)] = [
+            # Halves on double the volume: a 2-for-1 nobody listed.
+            quote("UNLISTED", day, 50 if late else 100, volume=4e6 if late else 2e6),
+            # Halves on thirty times the volume: bad news, a real move.
+            quote("CRASH", day, 50 if late else 100, volume=60e6 if late else 2e6),
+            quote("TWICE", day, 30, volume=1e6),
+        ]
+        quotes[("NASDAQ", day)] = [quote("TWICE", day, 31, volume=5e6)]
+    client = fake_client(quotes)
+    ingest.fetch_range(client, ["NYSE", "NASDAQ", "AMEX"], date(2024, 1, 2), date(2024, 1, 9))
+    ingest.compile_all()
+    return ingest.build_prices()
+
+
+def test_unlisted_splits_are_recorded_and_crashes_are_not(var):
+    counts = gap_fixture(var)
+    assert counts["suspected_unlisted_splits"] == 1
+    _, rows = market.query("SELECT symbol, date::VARCHAR, ratio, split_ratio FROM gaps")
+    assert rows == [("UNLISTED", "2024-01-05", 0.5, 0.5)]
+    # Prices are left exactly as the source gave them: flagged, never rewritten.
+    _, closes = market.query("SELECT close FROM prices WHERE symbol = 'UNLISTED' ORDER BY date")
+    assert [c[0] for c in closes] == [100, 100, 100, 50, 50, 50]
+
+
+def test_a_symbol_on_two_exchanges_has_one_price_a_day(var):
+    gap_fixture(var)
+    _, rows = market.query(
+        "SELECT exchange, count(*), min(close) FROM tradeable WHERE symbol = 'TWICE' GROUP BY 1"
+    )
+    assert rows == [("NASDAQ", 6, 31.0)]  # the listing that traded more
+    _, dupes = market.query(
+        "SELECT count(*) FROM "
+        "(SELECT symbol, date FROM tradeable GROUP BY 1, 2 HAVING count(*) > 1)"
+    )
+    assert dupes == [(0,)]

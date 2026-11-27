@@ -400,6 +400,39 @@ def split_is_unadjusted(prev_close: float, price: float, multiplier: float) -> b
     return abs(jump - math.log(multiplier)) < abs(jump)
 
 
+# Overnight moves beyond these are examined as possible splits the source did not list.
+GAP_DOWN, GAP_UP = 0.55, 1.9
+_SPLIT_SIZES = (2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 35, 40, 50, 100)
+GAP_RATIO_TOLERANCE = 0.06
+
+
+def looks_like_split(ratio: float, volume_ratio: float | None) -> float | None:
+    """If an overnight jump looks like an unlisted split, return the split's price ratio.
+
+    `ratio` is the open over the previous close. `volume_ratio` is the day's share volume
+    over the previous day's.
+
+    A split of N-for-1 divides the price by N and multiplies the share count, so volume
+    rises about N times. A reverse split does the opposite. A real crash or spike also
+    moves the price, but on many times the usual volume. So a jump counts as split-like
+    only when its size is close to a whole ratio and the volume changed by about as much
+    as that ratio predicts.
+
+    This is a judgment from daily bars, and it is sometimes wrong in both directions. That
+    is why the result is used to leave trades out, never to rewrite prices.
+    """
+    if ratio <= 0:
+        return None
+    candidates = [1 / n for n in _SPLIT_SIZES] + [float(n) for n in _SPLIT_SIZES]
+    nearest = min(candidates, key=lambda c: abs(math.log(ratio / c)))
+    if abs(math.log(ratio / nearest)) > GAP_RATIO_TOLERANCE:
+        return None
+    if volume_ratio is None or volume_ratio <= 0:
+        return nearest
+    expected = 1 / nearest  # N for a split, 1/N for a reverse split
+    return nearest if expected / 3 <= volume_ratio <= expected * 3 else None
+
+
 def _quotes_glob(p: Paths) -> str:
     return str(p.quotes / "*" / "*.parquet")
 
@@ -424,7 +457,19 @@ def build_prices() -> dict[str, int]:
     days = con.execute("SELECT count(*) FROM calendar").fetchone()
     if not days or not days[0]:
         raise RuntimeError(f"no {bench_ex}:{bench_sym} quotes; cannot derive a trading calendar")
-    con.execute("CREATE TABLE quotes AS SELECT q.* FROM raw_quotes q JOIN calendar USING (date)")
+    # A few symbols are filed under two US exchanges at once. Keep the listing that traded
+    # more, so a symbol has one price a day and a signal on it is one trade, not two.
+    us_list = ", ".join(f"'{e}'" for e in US_EXCHANGES)
+    con.execute(
+        f"""
+        CREATE TABLE quotes AS
+        SELECT q.* FROM raw_quotes q JOIN calendar USING (date)
+        QUALIFY q.exchange NOT IN ({us_list}) OR row_number() OVER (
+            PARTITION BY q.symbol, q.date, q.exchange IN ({us_list})
+            ORDER BY q.volume DESC NULLS LAST, q.exchange
+        ) = 1
+        """
+    )
 
     # Which listed splits still show up as a jump in the series?
     con.execute(
@@ -479,6 +524,30 @@ def build_prices() -> dict[str, int]:
         """,
         p.prices,
     )
+    # Jumps that survive the repair above: splits the source never listed, mostly recent.
+    jumps = con.execute(
+        f"""
+        WITH bars AS (
+            SELECT exchange, symbol, date, open, volume,
+                   lag(close) OVER w AS prev, lag(volume) OVER w AS prev_volume
+            FROM read_parquet('{p.prices}') WHERE exchange IN ({us_list})
+            WINDOW w AS (PARTITION BY exchange, symbol ORDER BY date)
+        )
+        SELECT exchange, symbol, date, open / prev, volume / nullif(prev_volume, 0)
+        FROM bars
+        WHERE prev > 0 AND open > 0 AND (open / prev > {GAP_UP} OR open / prev < {GAP_DOWN})
+        """
+    ).fetchall()
+    con.execute(
+        "CREATE TABLE gaps (exchange VARCHAR, symbol VARCHAR, date DATE, ratio DOUBLE, "
+        "volume_ratio DOUBLE, split_ratio DOUBLE)"
+    )
+    suspect = [
+        (*row, likely) for row in jumps if (likely := looks_like_split(row[3], row[4])) is not None
+    ]
+    if suspect:
+        con.executemany("INSERT INTO gaps VALUES (?, ?, ?, ?, ?, ?)", suspect)
+    _copy(con, "SELECT * FROM gaps ORDER BY exchange, symbol, date", p.gaps)
     _copy(con, "SELECT * FROM calendar ORDER BY date", p.calendar)
     _copy(con, "SELECT * FROM applied ORDER BY exchange, symbol, effective", p.applied_splits)
 
@@ -540,6 +609,7 @@ def build_prices() -> dict[str, int]:
         "trading_days": days[0],
         "price_rows": _count(con, p.prices),
         "splits_applied": _count(con, p.applied_splits),
+        "suspected_unlisted_splits": _count(con, p.gaps),
         "universe": _count(con, p.universe),
     }
     con.close()

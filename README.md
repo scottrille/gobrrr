@@ -133,6 +133,7 @@ diamond for live bets. When the diamond sits with the ring, live results agree w
 | `calendar` | days on which SPY traded |
 | `universe` | the tradeable set, ranked by dollar volume |
 | `splits` | the splits the build applied |
+| `gaps` | overnight jumps that look like splits the source never listed |
 | `tradeable` | `prices` for US listings, which is what a bet can be placed on |
 | `indices` | `prices` for index and breadth series, usable as signals only |
 | `almanac` | calendar facts for each trading day |

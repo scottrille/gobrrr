@@ -55,6 +55,11 @@ class Paths:
         return self.var / "applied_splits.parquet"
 
     @property
+    def gaps(self) -> Path:
+        """Overnight jumps that look like splits the source never listed."""
+        return self.var / "gaps.parquet"
+
+    @property
     def build_info(self) -> Path:
         return self.var / "build.json"
 

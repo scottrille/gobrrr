@@ -65,7 +65,15 @@ A hypothesis that looks good on history has proved very little. These rules are 
   - *Dividends are not adjusted.* Prices are split adjusted only.
   - *Split adjustment is repaired, not given.* The source adjusts some splits and not others
     (TSLA 2020 yes, TSLA 2022 no). `ingest.build_prices` applies a listed split only when the
-    series shows the jump. Symbols outside split coverage may still contain raw split jumps.
+    series shows the jump.
+  - *The source's split list is incomplete*, mostly for the last two years (SOXX 3-for-1 on
+    2026-11-05 was never listed). An overnight jump near a whole ratio, on volume that changed
+    by about that ratio, is recorded in `gaps` as a suspected split. **Prices are never
+    rewritten on a guess**: a real 50 percent crash looks the same in daily bars. Instead a
+    study leaves out any trade held across a gap and says how many, and the book voids such a
+    bet. The rule misfires both ways (it flags GME's real doubling on 2021-01-29).
+  - *Bets on SPY* cannot be measured against SPY. They are measured against SPY's average
+    return over a holding period of the same length (`study.benchmark_drift`).
 
 ## The book
 
@@ -79,6 +87,8 @@ A hypothesis that looks good on history has proved very little. These rules are 
 - **A late signal is missed, not entered late.** If a trigger is seen after the entry the
   backtest assumed, no bet is placed. Entering late would test a different strategy.
 - **Bets only move forward.** `settle` can run at any time, any number of times.
+- **A bet's entry price is re-read at exit.** A split listed after entry rescales history, so
+  the price stored at fill time may be in old shares.
 
 ## Engineering rules
 

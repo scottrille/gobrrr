@@ -218,6 +218,14 @@ class _Prices:
         ).fetchone()
         return (row[0], row[1]) if row else None
 
+    def gap_between(self, symbol: str, after: date, through: date) -> date | None:
+        """The first suspected unlisted split after `after` and on or before `through`."""
+        row = self.duck.execute(
+            "SELECT min(date) FROM gaps WHERE symbol = ? AND date > ? AND date <= ?",
+            [symbol, after, through],
+        ).fetchone()
+        return row[0] if row else None
+
     def sessions_after(self, day: date) -> int:
         return sum(1 for d in self.days if d > day)
 
@@ -291,13 +299,37 @@ def _exit(state: sqlite3.Connection, bet: dict[str, Any], prices: _Prices) -> st
     bench = prices.bench(exit_date)
     if not bench:
         return "waiting"
+    entered = date.fromisoformat(bet["entry_date"])
+    gap = prices.gap_between(bet["symbol"], entered, exit_date)
+    if gap:
+        # The share count appears to have changed while the bet was held. Its return cannot
+        # be computed honestly, so the bet is voided rather than scored.
+        state.execute(
+            "UPDATE bets SET status = 'cancelled', note = ? WHERE id = ?",
+            (
+                (note + "; " if note else "")
+                + f"void: suspected unlisted split on {gap} during the holding period",
+                bet["id"],
+            ),
+        )
+        return "cancelled"
+    # Read the entry price again from today's data. A split listed after the bet was placed
+    # rescales all earlier prices, and the stored entry price would then be in old shares.
+    entry_bar = prices.bar(bet["symbol"], entered)
+    entry_price = (
+        entry_bar[0 if bet["entry"] == "next_open" else 1] if entry_bar else bet["entry_price"]
+    ) or bet["entry_price"]
     sign = 1.0 if bet["side"] == "long" else -1.0
-    raw = exit_price / bet["entry_price"] - 1
+    raw = exit_price / entry_price - 1
     bench_ret = bench[1] / bet["bench_entry"] - 1
+    if bet["symbol"] == BENCHMARK[1]:
+        # A bet on the benchmark is measured against its average drift, as in study.
+        bench_ret = study.benchmark_drift(prices.duck, bet["horizon"], bet["entry"])
     state.execute(
-        "UPDATE bets SET status = 'closed', exit_date = ?, exit_price = ?, bench_exit = ?, "
-        "ret = ?, excess = ?, pnl = ?, note = ? WHERE id = ?",
+        "UPDATE bets SET status = 'closed', entry_price = ?, exit_date = ?, exit_price = ?, "
+        "bench_exit = ?, ret = ?, excess = ?, pnl = ?, note = ? WHERE id = ?",
         (
+            entry_price,
             exit_date.isoformat(),
             exit_price,
             bench[1],
@@ -324,8 +356,9 @@ def settle(state: sqlite3.Connection, duck: duckdb.DuckDBPyConnection) -> dict[s
             counts[outcome] += 1
     # A bet filled above may already be due (a one-session hold on a finished day).
     for bet in db.rows(state, "SELECT * FROM bets WHERE status = 'open' ORDER BY id"):
-        if _exit(state, bet, prices) == "closed":
-            counts["closed"] += 1
+        outcome = _exit(state, bet, prices)
+        if outcome in counts:
+            counts[outcome] += 1
     return counts
 
 
@@ -430,11 +463,18 @@ def positions(
             "ORDER BY date DESC LIMIT 1",
             [bet["symbol"]],
         ).fetchone()
+        # The entry price as today's data has it, in case a split has rescaled history.
+        entry_now = duck.execute(
+            f"SELECT {'open' if bet['entry'] == 'next_open' else 'close'} FROM tradeable "
+            "WHERE symbol = ? AND date = ?",
+            [bet["symbol"], bet["entry_date"]],
+        ).fetchone()
+        entry_price = (entry_now[0] if entry_now else None) or bet["entry_price"]
         if last:
             sign = 1.0 if bet["side"] == "long" else -1.0
             bet["mark_date"] = last[0].isoformat()
             bet["mark_price"] = last[1]
-            bet["unrealized_ret"] = sign * (last[1] / bet["entry_price"] - 1)
+            bet["unrealized_ret"] = sign * (last[1] / entry_price - 1)
             bet["unrealized_pnl"] = bet["unrealized_ret"] * bet["notional"]
     return bets
 

@@ -45,8 +45,8 @@ def market_data(var):
     return days
 
 
-def write_prices(var, rows) -> None:
-    """rows: (exchange, symbol, date, open, close)."""
+def write_prices(var, rows, gaps=()) -> None:
+    """rows: (exchange, symbol, date, open, close). gaps: (symbol, date) suspected splits."""
     var.var.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect()
     con.execute(
@@ -74,6 +74,13 @@ def write_prices(var, rows) -> None:
         f"''::VARCHAR AS ratio, 1.0 AS multiplier WHERE false) "
         f"TO '{var.applied_splits}' (FORMAT parquet)"
     )
+    con.execute(
+        "CREATE TABLE g (exchange VARCHAR, symbol VARCHAR, date DATE, ratio DOUBLE, "
+        "volume_ratio DOUBLE, split_ratio DOUBLE)"
+    )
+    if gaps:
+        con.executemany("INSERT INTO g VALUES ('NYSE', ?, ?, 0.5, 2.0, 0.5)", list(gaps))
+    con.execute(f"COPY g TO '{var.gaps}' (FORMAT parquet)")
     con.close()
 
 
