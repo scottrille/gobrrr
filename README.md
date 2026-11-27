@@ -34,11 +34,13 @@ Built so far:
   settles the book at set New York times on weekdays, and runs agent cycles if you turn them
   on. The agent is off by default, because each cycle spends Claude usage.
 
-Still to come: the web UI.
+- **The web UI.** `make serve` opens it on http://localhost:8377. One screen shows which
+  hypotheses are holding up, with the conversation with the agent beside it on every page.
 
 ## Setup
 
-Needs [uv](https://docs.astral.sh/uv/) and an EODData API key.
+Needs [uv](https://docs.astral.sh/uv/), Node 24, an EODData API key, and the `claude` command
+signed in to your subscription.
 
 ```
 echo "EODDATA_API_KEY=..." > .env.secret
@@ -101,6 +103,25 @@ uv run brrr config agent.cycle_minutes 120
 
 A signal query returns `date`, `symbol` and optionally `side`. It can read `prices`,
 `tradeable`, `indices`, `calendar`, `universe`, `almanac`, `events` and `event_symbols`.
+
+The UI:
+
+```
+make serve        # builds the UI, then runs it with the API and the scheduler
+```
+
+Open http://localhost:8377. It listens on this machine only.
+
+- **Desk**: where things stand, every live hypothesis with its evidence strip, what the agent
+  needs from you, and its latest journal entry.
+- **Hypotheses**: write one down, backtest it, start or stop betting on it, read its history.
+- **Signals**: what came in, by source, symbol or text, and the health of each source.
+- **The book**: every bet, realized profit over time, and price charts with entries and exits.
+- **Agent**: its journal and runs, a button to run a cycle now, and the settings.
+
+The evidence strip on each hypothesis plots mean return over SPY on one axis around zero:
+a hollow circle for the backtest in sample, a ring for the held-out backtest, and a solid
+diamond for live bets. When the diamond sits with the ring, live results agree with history.
 
 `make help` lists every target. `make check` is what CI runs.
 

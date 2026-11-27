@@ -115,6 +115,11 @@ A hypothesis that looks good on history has proved very little. These rules are 
   new route is covered without anyone remembering. No CORS, ever.
 - **What runs as the agent is set from the command line only** (`agent.claude_bin`). The API
   refuses to change it, so a bug in the web UI cannot become running a program.
+- **The UI renders fetched text as text.** No `dangerouslySetInnerHTML`. A link from fetched
+  content goes through `safeUrl`, which allows only http and https. The UI loads nothing
+  from other origins: fonts are bundled, and the content security policy forbids the rest.
+- **Check UI changes in a browser against the built files**, not only with typecheck and
+  unit tests. A page can pass both and still be laid out wrong.
 - **A test must not be able to start a real server or other long-running process.** Patch the
   thing that would start it. A check that is removed should make its test fail, not hang.
 - PRs that add an HTTP endpoint or parse outside input get a `/security-review` pass first,
@@ -142,6 +147,7 @@ gobrrr/api.py      the HTTP API for the web UI: loopback only, guarded against o
 gobrrr/scheduler.py  runs sources, price refreshes, settlement and agent cycles on a clock
 gobrrr/settings.py   owner-changeable settings and their defaults
 gobrrr/cli.py      the `brrr` command
+web/               the web UI: Vite, React, strict TypeScript, hand-drawn SVG charts
 tests/             unit tests, no network
 data/              seed index CSVs from the owner (not committed)
 var/               everything downloaded or derived (not committed)
