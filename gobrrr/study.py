@@ -57,6 +57,8 @@ _DATED_TABLES = {
 _BYPASS = re.compile(r"\b(main|memory|temp|system|pg_catalog)\s*\.|\bquery(_table)?\s*\(", re.I)
 
 CAVEATS = [
+    "Returns are measured over SPY for the same sessions. A trade in SPY itself is measured "
+    "over SPY's average return for a holding period of that length.",
     "History holds only symbols listed today, which flatters long-side results.",
     "Dividends are not included in returns.",
     "No trading costs are modelled.",
@@ -89,6 +91,30 @@ def default_holdout_start(con: duckdb.DuckDBPyConnection) -> date:
     if not row:
         raise StudyError("the trading calendar is empty")
     return row[0]
+
+
+def benchmark_drift(con: duckdb.DuckDBPyConnection, horizon: int, entry: str) -> float:
+    """What the benchmark itself returns, on average, over one holding period.
+
+    A bet on SPY cannot be measured against SPY: the difference is always zero. So a trade
+    in the benchmark is measured against this instead, the average return of holding SPY for
+    the same number of sessions starting on any day. A market-timing idea then has to beat
+    simply being in the market.
+    """
+    bench_ex, bench_sym = BENCHMARK
+    price, offset = ("open", horizon - 1) if entry == "next_open" else ("close", horizon)
+    row = con.execute(
+        f"""
+        WITH bench AS (
+            SELECT c.i, p.open, p.close FROM prices p JOIN calendar c USING (date)
+            WHERE p.exchange = ? AND p.symbol = ?
+        )
+        SELECT avg(x.close / e.{price} - 1) FROM bench e JOIN bench x ON x.i = e.i + ?
+        WHERE e.{price} > 0
+        """,
+        [bench_ex, bench_sym, offset],
+    ).fetchone()
+    return float(row[0]) if row and row[0] is not None else 0.0
 
 
 def trades_for(
@@ -172,11 +198,41 @@ def trades_for(
         JOIN bench be ON be.i = s.entry_i
         JOIN bench bx ON bx.i = s.exit_i
         WHERE pe.{price} > 0 AND px.close > 0 AND be.{price} > 0
+          -- Leave out a trade held across a suspected unlisted split: its return is an
+          -- artefact of the share count changing, not something the stock did.
+          AND NOT EXISTS (
+              SELECT 1 FROM gaps g
+              WHERE g.symbol = s.symbol AND g.date > pe.date AND g.date <= px.date
+          )
         ORDER BY pe.date, s.symbol, s.side
         """
     ).fetchall()
+    across_gap = con.execute(
+        f"""
+        WITH px AS (
+            SELECT t.symbol, c.i, t.date FROM tradeable t JOIN calendar c USING (date)
+        ), placed AS (
+            SELECT s.*, {entry_i} AS entry_i FROM _signals s
+        ), spans AS (
+            SELECT *, {exit_i} AS exit_i FROM placed
+        )
+        SELECT count(*) FROM spans s
+        JOIN px pe ON pe.symbol = s.symbol AND pe.i = s.entry_i
+        JOIN px ON px.symbol = s.symbol AND px.i = s.exit_i
+        WHERE EXISTS (
+            SELECT 1 FROM gaps g
+            WHERE g.symbol = s.symbol AND g.date > pe.date AND g.date <= px.date
+        )
+        """
+    ).fetchall()[0][0]
+    con.execute("CREATE OR REPLACE TEMP TABLE _across_gap AS SELECT ? AS n", [across_gap])
     trades = []
+    drift = None
     for when, symbol, which, entry_date, exit_date, entry_px, exit_px, ret, bench in rows:
+        if symbol == bench_sym:
+            if drift is None:
+                drift = benchmark_drift(con, horizon, entry)
+            bench = drift
         sign = 1.0 if which == "long" else -1.0
         trades.append(
             Trade(
@@ -326,6 +382,12 @@ def run(
         )
     if entry == "close":
         flags.append("same-day close entry: honest only if the signal is known before the close")
+    left_out = con.execute("SELECT n FROM _across_gap").fetchall()[0][0]
+    if left_out:
+        flags.append(
+            f"{left_out} trades left out: a suspected unlisted split falls inside the holding "
+            "period, so the price change there cannot be trusted"
+        )
     extreme = sum(abs(t.ret) > EXTREME_RETURN for t in trades)
     if extreme:
         flags.append(
@@ -338,7 +400,8 @@ def run(
         "horizon": horizon,
         "entry": entry,
         "holdout_start": holdout_start.isoformat(),
-        "signals_not_completed": incomplete,
+        "signals_not_completed": incomplete - left_out,
+        "trades_left_out_for_gaps": left_out,
         "grade": grade,
         "flags": flags,
         "caveats": CAVEATS,

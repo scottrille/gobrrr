@@ -86,6 +86,29 @@ def test_short_side_flips_the_sign_and_excess_is_over_the_benchmark(var):
     assert by_side["short"].excess == pytest.approx(-0.16)
 
 
+def test_a_trade_in_the_benchmark_is_measured_against_its_average_drift(var):
+    days = trading_days(6)
+    # SPY gains 1 percent every session except the fourth, when it gains 5.
+    closes = [100.0]
+    for i in range(1, 6):
+        closes.append(closes[-1] * (1.05 if i == 3 else 1.01))
+    rows = [("AMEX", "SPY", d, closes[i], closes[i]) for i, d in enumerate(days)]
+    write_prices(var, rows)
+    con = market.connect()
+    drift = study.benchmark_drift(con, 1, "close")
+    assert drift == pytest.approx((4 * 0.01 + 0.05) / 5)
+    # A signal that picks the good session beats simply holding; one that does not, trails.
+    ((good,), _) = study.trades_for(con, signal((days[2], "SPY")), horizon=1, entry="close")
+    assert good.ret == pytest.approx(0.05)
+    assert good.excess == pytest.approx(0.05 - drift)
+    ((plain,), _) = study.trades_for(con, signal((days[0], "SPY")), horizon=1, entry="close")
+    assert plain.excess == pytest.approx(0.01 - drift)
+    ((short,), _) = study.trades_for(
+        con, signal((days[2], "SPY", "short")), horizon=1, entry="close"
+    )
+    assert short.excess == pytest.approx(-(0.05 - drift))
+
+
 def test_signals_without_prices_are_counted_not_dropped_silently(market_data):
     days = market_data
     sql = signal((days[-1], "AAA"), (days[2], "NOPE"), (days[2], "DJI"), (days[2], "AAA"))
@@ -100,6 +123,30 @@ def test_duplicate_signals_count_once(market_data):
     sql = signal((days[2], "AAA"), (days[2], "aaa"), (days[2], "AAA"))
     trades, _ = study.trades_for(market.connect(), sql, horizon=1)
     assert len(trades) == 1
+
+
+def test_trades_held_across_a_suspected_split_are_left_out_and_counted(var):
+    days = trading_days(8)
+    rows = [("AMEX", "SPY", d, 100.0, 100.0) for d in days]
+    # AAA appears to halve at session 5: an unlisted 2-for-1, not a loss.
+    rows += [
+        ("NYSE", "AAA", d, 100.0 if i < 4 else 50.0, 100.0 if i < 4 else 50.0)
+        for i, d in enumerate(days)
+    ]
+    write_prices(var, rows, gaps=[("AAA", days[4])])
+    con = market.connect()
+    sql = " UNION ALL ".join(signal((d, "AAA")) for d in (days[1], days[2], days[3], days[4]))
+    trades, incomplete = study.trades_for(con, sql, horizon=2)
+    # Entering sessions 3 and 4 would hold across session 5. Entering at 5's own open, or
+    # later, starts after the jump and is unaffected.
+    assert [t.entry_date for t in trades] == [days[2], days[4], days[5]]
+    assert [round(t.ret, 6) for t in trades] == [0.0, 0.0, 0.0]
+    assert incomplete == 1
+    result = study.run(con, sql, horizon=2)
+    assert result["trades_left_out_for_gaps"] == 1
+    assert result["signals_not_completed"] == 0
+    assert any("suspected unlisted split" in flag for flag in result["flags"])
+    assert not any("unadjusted splits" in flag for flag in result["flags"])
 
 
 # ------------------------------------------------------------------- bad queries

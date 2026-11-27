@@ -20,6 +20,9 @@ Views and tables:
     calendar       date, i          trading days, numbered from 1
     universe       exchange, symbol, name, type, close, dollar_volume, rank
     splits         exchange, symbol, effective, ratio, multiplier
+    gaps           exchange, symbol, date, ratio, volume_ratio, split_ratio
+                   overnight jumps that look like splits the source never listed; a trade
+                   held across one is left out of studies and voided in the book
     almanac        one row of calendar facts per trading day (see gobrrr/almanac.py)
     events         id, source, occurred_at (UTC), known_date, title, body, url, symbols, data
     event_symbols  event_id, source, known_date, symbol        (events unnested by symbol)
@@ -146,6 +149,7 @@ def connect(state: bool = True) -> duckdb.DuckDBPyConnection:
         "_calendar": p.calendar,
         "universe": p.universe,
         "splits": p.applied_splits,
+        "gaps": p.gaps,
     }
     missing = [str(path.name) for path in files.values() if not path.exists()]
     if missing:
