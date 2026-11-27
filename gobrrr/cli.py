@@ -12,6 +12,7 @@ import duckdb
 
 from gobrrr import (
     agent,
+    api,
     book,
     catalog,
     db,
@@ -664,6 +665,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    print(f"gobrrr on http://localhost:{args.port}  (ctrl-c to stop)", flush=True)
+    api.serve(port=args.port, with_scheduler=not args.no_scheduler)
+    return 0
+
+
 def _print_table(columns: list[str], rows: list[tuple]) -> None:
     def fmt(value: object) -> str:
         if isinstance(value, float):
@@ -865,6 +872,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_cmd.add_argument("--once", action="store_true", help="one pass, then exit")
     run_cmd.set_defaults(func=cmd_run)
+
+    serve_cmd = commands.add_parser("serve", help="the web UI and API, with the scheduler")
+    serve_cmd.add_argument("--port", type=int, default=8377)
+    serve_cmd.add_argument("--no-scheduler", action="store_true")
+    serve_cmd.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)
     return args.func(args)
