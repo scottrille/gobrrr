@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import io
 import ipaddress
 import json
 import re
@@ -94,11 +95,27 @@ class Http:
         if not self._host_check(request.url.host):
             raise SourceError(f"refusing non-public host {request.url.host!r}")
 
+    @staticmethod
+    def _check_peer(response: httpx.Response) -> None:
+        """Refuse a response that came from a non-public address.
+
+        The hook above checks what the name resolved to, but the connection resolves it
+        again, and a hostile DNS server can answer differently the second time. This checks
+        the address actually connected to, before any of the body is read or stored.
+        """
+        stream = response.extensions.get("network_stream")
+        peer = stream.get_extra_info("server_addr") if stream else None
+        if peer and not ipaddress.ip_address(peer[0]).is_global:
+            raise SourceError(
+                f"refusing response from non-public address for {response.url.host!r}"
+            )
+
     def get(self, url: str, headers: dict[str, str] | None = None) -> bytes:
         if urlsplit(url).scheme not in ("http", "https"):
             raise SourceError("source URLs must be http or https")
         try:
             with self._client.stream("GET", url, headers=headers) as response:
+                self._check_peer(response)
                 if response.status_code != 200:
                     raise SourceError(f"HTTP {response.status_code} from {response.url.host}")
                 chunks, size = [], 0
@@ -197,7 +214,9 @@ Fetcher = Callable[[dict[str, Any], Http, datetime], list[Event]]
 
 
 def _feed_entries(raw: bytes) -> list[Any]:
-    parsed = feedparser.parse(raw)
+    # Wrapped in a stream on purpose: given bare bytes or a string, feedparser first tries
+    # to open them as a local file path, so a body of "/some/file" would read that file.
+    parsed = feedparser.parse(io.BytesIO(raw))
     if parsed.bozo and not parsed.entries:
         raise SourceError(f"not a readable feed: {type(parsed.bozo_exception).__name__}")
     return list(parsed.entries)

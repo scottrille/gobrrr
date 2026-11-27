@@ -198,6 +198,34 @@ def test_public_host_check(host, public):
     assert sources._is_public_host(host) is public
 
 
+class _Stream:
+    def __init__(self, address: str) -> None:
+        self.address = address
+
+    def get_extra_info(self, name: str):
+        return (self.address, 443) if name == "server_addr" else None
+
+
+@pytest.mark.parametrize(("peer", "allowed"), [("127.0.0.1", False), ("93.184.216.34", True)])
+def test_http_checks_the_address_actually_connected_to(peer, allowed):
+    # The name passed the host check, but the connection landed somewhere else (DNS rebinding).
+    response = httpx.Response(200, content=b"x", extensions={"network_stream": _Stream(peer)})
+    http = http_for({"https://x.test": response})
+    if allowed:
+        assert http.get("https://x.test/") == b"x"
+    else:
+        with pytest.raises(sources.SourceError, match="non-public address"):
+            http.get("https://x.test/")
+
+
+def test_a_feed_body_that_is_a_file_path_is_not_opened(tmp_path):
+    feed = tmp_path / "local.xml"
+    feed.write_bytes(RSS)
+    http = http_for({"https://x.test": str(feed).encode()})
+    with pytest.raises(sources.SourceError, match="not a readable feed"):
+        sources.fetch_rss({"url": "https://x.test/feed"}, http, NOW)
+
+
 def test_http_caps_response_size(monkeypatch):
     monkeypatch.setattr(sources, "MAX_RESPONSE_BYTES", 10)
     with pytest.raises(sources.SourceError, match="over 10 bytes"):
