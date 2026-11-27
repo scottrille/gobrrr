@@ -168,7 +168,64 @@ MIGRATIONS = [
     CREATE UNIQUE INDEX bets_signal ON bets (hypothesis_id, symbol, side, signal_date)
         WHERE signal_date IS NOT NULL;
     """,
+    """
+    CREATE TABLE settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+
+    -- One row per invocation of the LLM agent.
+    CREATE TABLE agent_runs (
+        id INTEGER PRIMARY KEY,
+        -- cycle | chat
+        kind TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        -- running | ok | error | timeout
+        status TEXT NOT NULL DEFAULT 'running',
+        pid INTEGER,
+        model TEXT NOT NULL DEFAULT '',
+        session_id TEXT,
+        turns INTEGER,
+        cost_usd REAL,
+        tool_calls INTEGER NOT NULL DEFAULT 0,
+        -- The agent's final message.
+        output TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT ''
+    );
+
+    -- What the agent chose to write down about a run, for the owner to read.
+    CREATE TABLE journal (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL,
+        run_id INTEGER REFERENCES agent_runs(id),
+        text TEXT NOT NULL
+    );
+
+    -- The conversation between the owner and the agent.
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL,
+        -- human | agent
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        run_id INTEGER REFERENCES agent_runs(id)
+    );
+    """,
 ]
+
+
+def get_setting(con: sqlite3.Connection, key: str, default: Any = None) -> Any:
+    row = con.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return json.loads(row["value"]) if row else default
+
+
+def set_setting(con: sqlite3.Connection, key: str, value: Any) -> None:
+    con.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (key, json.dumps(value)),
+    )
 
 
 def now() -> str:

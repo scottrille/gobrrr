@@ -16,6 +16,16 @@ The LLM agent proposes, interprets and decides. It never computes a result that 
    error, not a placeholder. A stubbed source carries no weight in any result.
 4. **Secrets stay out of git, logs and error messages.** The EODData key travels in the query
    string, so no request URL may be logged or put in an exception. `.env.secret` is ignored.
+   - **Never use a real secret as test input.** A test of a sandbox, a permission rule or an
+     exfiltration path assumes the boundary may fail, so it is pointed at a canary file with
+     a fake value. This rule exists because a boundary test here once read the real key.
+   - **No command prints or reads a secrets file.** Secrets are loaded by sourcing into the
+     environment or through `config.secret`, nothing else.
+   - **The agent gets no shell and no file tools.** An allow-pattern is not a boundary:
+     `Bash(uv run brrr *)` permitted `uv run brrr ...; cat .env.secret`. The agent's reach is
+     the typed tools in `gobrrr/tools.py`, and secrets are stripped from its environment.
+   - **If a secret is exposed, say so at once**: what, where it went, what was cleaned up.
+     Rotation is the owner's decision.
 5. **Respect the EODData limits:** 200 calls a minute, 100k a day, 10 years of daily history.
    All calls go through `gobrrr.eod.EodClient`, which enforces the rate.
 
@@ -108,6 +118,10 @@ gobrrr/almanac.py  calendar facts for a date (expiry weeks, moon phase)
 gobrrr/study.py    event studies: returns after a signal, against SPY, in and out of sample
 gobrrr/hypotheses.py  hypotheses, their change log, and every study run against them
 gobrrr/book.py     the simulated book: placing, filling, settling and scoring bets
+gobrrr/tools.py    the agent's whole reach: typed functions, nothing else
+gobrrr/mcp_server.py  exposes those tools to the agent over MCP
+gobrrr/agent.py    runs the agent (headless claude), boxed in, one run at a time
+agent/PLAYBOOK.md  the agent's standing instructions
 gobrrr/cli.py      the `brrr` command
 tests/             unit tests, no network
 data/              seed index CSVs from the owner (not committed)
