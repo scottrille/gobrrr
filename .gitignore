@@ -1,0 +1,15 @@
+# secrets
+.env
+.env.*
+# seed data (327 MB) and everything derived from it
+data/
+var/
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+# node
+node_modules/
+dist/
