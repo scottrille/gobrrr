@@ -17,12 +17,14 @@ Two things about the source data shape the build, both observed against the live
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import json
 import math
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -332,6 +334,54 @@ def compile_all(force: bool = False) -> int:
         for year in sorted(years):
             written += compile_year(exchange, year, force)
     return written
+
+
+# -------------------------------------------------------------------------- update
+
+
+@contextmanager
+def build_lock() -> Iterator[None]:
+    """Hold while writing quotes or built files, so two updates cannot interleave."""
+    p = paths()
+    p.var.mkdir(parents=True, exist_ok=True)
+    with (p.var / "ingest.lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("another market data update is running") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def update(days: int = 7, client: EodClient | None = None, today: date | None = None) -> dict:
+    """Refresh recent days from the API and rebuild. Returns a summary.
+
+    A day already fetched after its session ended is not fetched again, so running this
+    several times a day costs a few calls each time.
+    """
+    today = today or date.today()
+    own = client is None
+    client = client or EodClient()
+    try:
+        with build_lock():
+            fetch_reference(client)
+            report = fetch_range(client, ALL_EXCHANGES, today - timedelta(days=days), today)
+            compiled = compile_all()
+            splits = fetch_symbol_splits(client, split_coverage_symbols())
+            counts = build_prices()
+    finally:
+        if own:
+            client.close()
+    return {
+        "fetched": report.fetched,
+        "failed": report.failed + splits.failed,
+        "first_error": report.first_error or splits.first_error,
+        "compiled": compiled,
+        "api_calls": client.calls,
+        **counts,
+    }
 
 
 # --------------------------------------------------------------------------- build

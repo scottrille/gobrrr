@@ -130,6 +130,8 @@ gobrrr/tools.py    the agent's whole reach: typed functions, nothing else
 gobrrr/mcp_server.py  exposes those tools to the agent over MCP
 gobrrr/agent.py    runs the agent (headless claude), boxed in, one run at a time
 agent/PLAYBOOK.md  the agent's standing instructions
+gobrrr/scheduler.py  runs sources, price refreshes, settlement and agent cycles on a clock
+gobrrr/settings.py   owner-changeable settings and their defaults
 gobrrr/cli.py      the `brrr` command
 tests/             unit tests, no network
 data/              seed index CSVs from the owner (not committed)

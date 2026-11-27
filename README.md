@@ -30,7 +30,11 @@ Built so far:
   SQL, hypotheses, studies, bets, requests to you, a journal) plus web search and fetch. It
   has no shell and no file access. Its instructions are in `agent/PLAYBOOK.md`.
 
-Still to come: the scheduler that runs all of this unattended, and the web UI.
+- **The scheduler.** `brrr run` fetches sources as they come due, refreshes prices and
+  settles the book at set New York times on weekdays, and runs agent cycles if you turn them
+  on. The agent is off by default, because each cycle spends Claude usage.
+
+Still to come: the web UI.
 
 ## Setup
 
@@ -84,6 +88,15 @@ uv run brrr agent cycle                  # one research cycle, now
 uv run brrr agent chat "What have you found about insider buying?"
 uv run brrr agent journal                # what it wrote about its runs
 uv run brrr config agent.model opus      # default is the claude CLI's own default
+```
+
+Running unattended:
+
+```
+make run                                  # the scheduler, in the foreground
+uv run brrr config                        # every setting and its value
+uv run brrr config agent.enabled true     # let it run research cycles
+uv run brrr config agent.cycle_minutes 120
 ```
 
 A signal query returns `date`, `symbol` and optionally `side`. It can read `prices`,
