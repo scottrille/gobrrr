@@ -212,6 +212,18 @@ MIGRATIONS = [
         run_id INTEGER REFERENCES agent_runs(id)
     );
     """,
+    """
+    -- What the scheduler did and when.
+    CREATE TABLE job_log (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL,
+        job TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        seconds REAL NOT NULL,
+        detail TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX job_log_job ON job_log (job, id);
+    """,
 ]
 
 

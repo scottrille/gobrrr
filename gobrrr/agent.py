@@ -25,25 +25,19 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from gobrrr import db, market
+from gobrrr import db, market, settings
 from gobrrr.config import ROOT, paths
 from gobrrr.mcp_server import SERVER_NAME
 
 PLAYBOOK = ROOT / "agent" / "PLAYBOOK.md"
 BUILTIN_TOOLS = ("WebSearch", "WebFetch")
-DEFAULT_TIMEOUT_MINUTES = 30
 CHAT_HISTORY = 20
 # Anything in the environment that looks like a credential is kept from the agent process,
 # except the claude CLI's own authentication.
 _SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.I)
 _AGENT_AUTH = ("ANTHROPIC_", "CLAUDE_")
 
-SETTINGS: dict[str, Any] = {
-    # Empty means the claude CLI's own default model.
-    "agent.model": "",
-    "agent.timeout_minutes": DEFAULT_TIMEOUT_MINUTES,
-    "agent.claude_bin": "claude",
-}
+SETTINGS = settings.DEFAULTS
 
 
 class AgentError(RuntimeError):
@@ -59,7 +53,7 @@ def child_env(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 def setting(state, key: str) -> Any:
-    return db.get_setting(state, key, SETTINGS[key])
+    return settings.get(state, key)
 
 
 def mcp_config(run_id: int) -> dict[str, Any]:

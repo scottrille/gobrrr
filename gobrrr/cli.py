@@ -10,7 +10,19 @@ from typing import Any
 
 import duckdb
 
-from gobrrr import agent, book, catalog, db, hypotheses, ingest, market, sources, study
+from gobrrr import (
+    agent,
+    book,
+    catalog,
+    db,
+    hypotheses,
+    ingest,
+    market,
+    scheduler,
+    settings,
+    sources,
+    study,
+)
 from gobrrr.config import ALL_EXCHANGES, paths
 from gobrrr.eod import EodClient
 
@@ -60,20 +72,30 @@ def _build(fetch_splits: bool = True) -> None:
 
 def cmd_backfill(args: argparse.Namespace) -> int:
     start = date.fromisoformat(args.start) if args.start else ingest.default_start()
-    failed = _fetch(start, date.today(), args.exchanges, reference=True)
-    _build()
+    try:
+        with ingest.build_lock():
+            failed = _fetch(start, date.today(), args.exchanges, reference=True)
+            _build()
+    except RuntimeError as exc:
+        return _fail(exc)
     return 1 if failed else 0
 
 
 def cmd_update(args: argparse.Namespace) -> int:
-    start = date.today() - timedelta(days=args.days)
-    failed = _fetch(start, date.today(), list(ALL_EXCHANGES), reference=True)
-    _build()
-    return 1 if failed else 0
+    try:
+        summary = ingest.update(args.days)
+    except RuntimeError as exc:
+        return _fail(exc)
+    print(json.dumps(summary))
+    return 1 if summary["failed"] else 0
 
 
 def cmd_build(args: argparse.Namespace) -> int:
-    _build(fetch_splits=False)
+    try:
+        with ingest.build_lock():
+            _build(fetch_splits=False)
+    except RuntimeError as exc:
+        return _fail(exc)
     return 0
 
 
@@ -624,17 +646,21 @@ def cmd_config(args: argparse.Namespace) -> int:
     if args.value is None:
         print(json.dumps(agent.setting(state, args.key)))
         return 0
-    default = agent.SETTINGS[args.key]
     try:
-        value: Any = type(default)(args.value) if not isinstance(default, bool) else None
-        if isinstance(default, bool):
-            if args.value.lower() not in ("true", "false"):
-                raise ValueError("expected true or false")
-            value = args.value.lower() == "true"
+        value = settings.parse(args.key, args.value)
     except ValueError as exc:
         return _fail(exc)
     db.set_setting(state, args.key, value)
     print(f"{args.key} = {json.dumps(value)}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if args.once:
+        for result in scheduler.tick():
+            print(json.dumps(result))
+        return 0
+    scheduler.run_forever()
     return 0
 
 
@@ -833,6 +859,12 @@ def main(argv: list[str] | None = None) -> int:
     config_cmd.add_argument("key", nargs="?")
     config_cmd.add_argument("value", nargs="?")
     config_cmd.set_defaults(func=cmd_config)
+
+    run_cmd = commands.add_parser(
+        "run", help="run the scheduler: sources, price updates, settlement, agent cycles"
+    )
+    run_cmd.add_argument("--once", action="store_true", help="one pass, then exit")
+    run_cmd.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)
     return args.func(args)
