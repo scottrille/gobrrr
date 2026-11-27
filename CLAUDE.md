@@ -25,12 +25,23 @@ A hypothesis that looks good on history has proved very little. These rules are 
 
 - **Forward results outrank backtests.** A hypothesis is scored on bets placed after it was
   written down. A backtest only decides whether it is worth forward testing.
-- **Hold out data.** Any backtest reports an out-of-sample period separately from the period
-  the idea was shaped on. Never tune on the holdout.
-- **Count the attempts.** Every backtest run is recorded against its hypothesis. Twenty tries
-  will produce one "significant" result by chance.
+- **Write it down first.** A hypothesis is recorded before it is tested, and every later
+  change to it is logged with the old value and a reason.
+- **Hold out data.** `study.run` reports the last 30 percent of history separately. A
+  hypothesis's holdout boundary is fixed at its first study and never moves. Never tune on
+  the holdout.
+- **Count the attempts.** Every backtest run is recorded against its hypothesis, and each
+  result says which attempt it is. Twenty tries will produce one "significant" result by
+  chance.
+- **Same-day signals are one observation.** The t statistic is computed on per-day averages,
+  because a hundred stocks reacting to one headline is one event, not a hundred.
+- **The grade is computed, not argued.** `study.assess` decides supported, weak or
+  unsupported. The agent reports that grade and may not substitute its own reading.
 - **Compare with the benchmark.** Returns are reported in excess of SPY over the same days.
 - **No look-ahead.** A bet fills at the first open or close after the signal became public.
+  Studies take an event's `known_date` and enter at the next open after it.
+- **Queries are untrusted.** Signal queries run in a DuckDB connection that can read the
+  built price files and nothing else: no other files, no writes, no extensions, no settings.
 - **Known gaps in the price data**, which every backtest inherits:
   - *Survivorship.* EODData history contains only symbols that are listed today. Delisted
     and acquired companies are missing, which flatters long-side results.
@@ -76,11 +87,13 @@ A hypothesis that looks good on history has proved very little. These rules are 
 gobrrr/config.py   paths, exchange lists, secrets
 gobrrr/eod.py      EODData client (rate limit, retries, no key leaks)
 gobrrr/ingest.py   fetch -> compile -> build adjusted prices, calendar, universe
-gobrrr/market.py   read-only DuckDB views over the built data
+gobrrr/market.py   sandboxed DuckDB over prices, events and the almanac
 gobrrr/db.py       SQLite state database and its migrations
 gobrrr/sources.py  signal source kinds, the registry, and the runner that stores events
 gobrrr/catalog.py  the starting set of sources, and requests for the owner
 gobrrr/almanac.py  calendar facts for a date (expiry weeks, moon phase)
+gobrrr/study.py    event studies: returns after a signal, against SPY, in and out of sample
+gobrrr/hypotheses.py  hypotheses, their change log, and every study run against them
 gobrrr/cli.py      the `brrr` command
 tests/             unit tests, no network
 data/              seed index CSVs from the owner (not committed)
