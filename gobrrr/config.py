@@ -55,6 +55,10 @@ class Paths:
         return self.var / "applied_splits.parquet"
 
     @property
+    def build_info(self) -> Path:
+        return self.var / "build.json"
+
+    @property
     def state(self) -> Path:
         """SQLite: sources, events, and everything else the system records about itself."""
         return self.var / "state.db"

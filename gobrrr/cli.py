@@ -10,7 +10,7 @@ from typing import Any
 
 import duckdb
 
-from gobrrr import catalog, db, hypotheses, ingest, market, sources, study
+from gobrrr import book, catalog, db, hypotheses, ingest, market, sources, study
 from gobrrr.config import ALL_EXCHANGES, paths
 from gobrrr.eod import EodClient
 
@@ -441,6 +441,131 @@ def cmd_study(args: argparse.Namespace) -> int:
     return 0
 
 
+def _with_market(action):
+    """Run action(state, duck) with both databases open; report errors without a traceback."""
+    try:
+        duck = market.connect()
+    except RuntimeError as exc:
+        return _fail(exc)
+    try:
+        return action(db.connect(), duck)
+    except (book.BookError, hypotheses.HypothesisError) as exc:
+        return _fail(exc)
+    finally:
+        duck.close()
+
+
+def cmd_bet_place(args: argparse.Namespace) -> int:
+    def action(state, duck) -> int:
+        bet_id = book.place(
+            state,
+            duck,
+            args.hypothesis,
+            args.symbol,
+            args.side,
+            args.reason,
+            origin=args.origin,
+            horizon=args.horizon,
+            entry=args.entry,
+            notional=args.notional,
+            event_ids=args.events,
+        )
+        print(f"bet #{bet_id} placed; it fills at the next {args.entry or 'entry'} price")
+        return 0
+
+    return _with_market(action)
+
+
+def cmd_bet_close(args: argparse.Namespace) -> int:
+    try:
+        outcome = book.request_close(db.connect(), args.id, args.reason)
+    except book.BookError as exc:
+        return _fail(exc)
+    print(f"bet #{args.id}: {outcome}")
+    return 0
+
+
+def cmd_bet_list(args: argparse.Namespace) -> int:
+    def action(state, duck) -> int:
+        records = book.positions(state, duck, args.status)[: args.limit]
+        if not args.json:
+            for record in records:
+                result = (
+                    record["ret"] if record["status"] == "closed" else record.get("unrealized_ret")
+                )
+                record["return"] = _percent(result)
+                record["excess"] = _percent(record["excess"])
+        columns = ["id", "hypothesis_id", "status", "symbol", "side", "entry_date", "exit_date"]
+        _emit(args, records, [*columns, "return", "excess", "reason"])
+        return 0
+
+    return _with_market(action)
+
+
+def cmd_book_settle(args: argparse.Namespace) -> int:
+    def action(state, duck) -> int:
+        fired = book.run_triggers(state, duck) if args.triggers else {}
+        settled = book.settle(state, duck)
+        print(json.dumps({"triggers": fired, "settled": settled}))
+        return 0
+
+    return _with_market(action)
+
+
+def cmd_book_summary(args: argparse.Namespace) -> int:
+    def action(state, duck) -> int:
+        total = book.summary(state, duck)
+        cards = book.scorecard(state, duck)
+        if args.json:
+            print(json.dumps({"summary": total, "hypotheses": cards}, indent=1))
+            return 0
+        print(
+            f"{total['open']} open, {total['pending']} pending, {total['closed']} closed, "
+            f"{total['cancelled']} cancelled"
+        )
+        print(
+            f"realized {total['realized_pnl']:+,.0f}  unrealized {total['unrealized_pnl']:+,.0f}  "
+            f"hit rate {'' if total['hit_rate'] is None else format(total['hit_rate'], '.0%')}  "
+            f"mean excess {_percent(total['mean_excess'])}"
+        )
+        table = []
+        for card in cards:
+            forward = card["forward"]
+            t_stat = forward.get("t_stat")
+            table.append(
+                (
+                    card["id"],
+                    card["status"],
+                    card["latest_grade"],
+                    card["open"],
+                    card["closed"],
+                    _percent(forward.get("mean_excess")),
+                    "" if forward.get("hit_rate") is None else f"{forward['hit_rate']:.0%}",
+                    "" if t_stat is None else f"{t_stat:.2f}",
+                    f"{card['realized_pnl']:+,.0f}",
+                    card["title"][:50],
+                )
+            )
+        _print_table(
+            [
+                "id",
+                "status",
+                "backtest",
+                "open",
+                "closed",
+                "fwd excess",
+                "hit",
+                "t",
+                "pnl",
+                "title",
+            ],
+            table,
+        )
+        return 0
+
+    return _with_market(action)
+
+
 def _print_table(columns: list[str], rows: list[tuple]) -> None:
     def fmt(value: object) -> str:
         if isinstance(value, float):
@@ -580,6 +705,40 @@ def main(argv: list[str] | None = None) -> int:
     study_cmd.add_argument("--entry", choices=study.ENTRIES)
     study_cmd.add_argument("--json", action="store_true")
     study_cmd.set_defaults(func=cmd_study)
+
+    bet = commands.add_parser("bet", help="simulated bets (no real money)")
+    bet = bet.add_subparsers(dest="bet_command", required=True)
+    bet_place = bet.add_parser("place", help="bet on an active hypothesis")
+    bet_place.add_argument("--hypothesis", type=int, required=True)
+    bet_place.add_argument("--symbol", required=True)
+    bet_place.add_argument("--side", required=True, choices=study.SIDES)
+    bet_place.add_argument("--reason", required=True, help="what signal prompted this")
+    bet_place.add_argument("--horizon", type=int, help="sessions held; default the hypothesis's")
+    bet_place.add_argument("--entry", choices=study.ENTRIES, help="default the hypothesis's")
+    bet_place.add_argument("--notional", type=float, default=book.DEFAULT_NOTIONAL)
+    bet_place.add_argument("--events", type=int, nargs="*", help="ids of the triggering events")
+    bet_place.add_argument("--origin", default="agent", choices=["agent", "human"])
+    bet_place.set_defaults(func=cmd_bet_place)
+    bet_close = bet.add_parser("close", help="end a bet early, at the next close")
+    bet_close.add_argument("id", type=int)
+    bet_close.add_argument("--reason", required=True)
+    bet_close.set_defaults(func=cmd_bet_close)
+    bet_list = bet.add_parser("list")
+    bet_list.add_argument("--status", choices=["pending", "open", "closed", "cancelled"])
+    bet_list.add_argument("--limit", type=int, default=50)
+    bet_list.add_argument("--json", action="store_true")
+    bet_list.set_defaults(func=cmd_bet_list)
+
+    book_cmd = commands.add_parser("book", help="the simulated book as a whole")
+    book_cmd = book_cmd.add_subparsers(dest="book_command", required=True)
+    book_settle = book_cmd.add_parser("settle", help="fill and close bets from prices on disk")
+    book_settle.add_argument(
+        "--triggers", action="store_true", help="first place bets for trigger queries that fired"
+    )
+    book_settle.set_defaults(func=cmd_book_settle)
+    book_summary = book_cmd.add_parser("summary", help="totals and each hypothesis's record")
+    book_summary.add_argument("--json", action="store_true")
+    book_summary.set_defaults(func=cmd_book_summary)
 
     args = parser.parse_args(argv)
     return args.func(args)

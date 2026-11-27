@@ -32,7 +32,7 @@ trades on something that was not yet public. An event before the 09:30 New York 
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -124,6 +124,18 @@ def _load_almanac(con: duckdb.DuckDBPyConnection) -> None:
     facts = [{**almanac.facts(day), "date": day} for day in days]
     loaded = pa.Table.from_pylist(facts)  # noqa: F841 - read by DuckDB below
     con.execute("CREATE TABLE almanac AS SELECT * FROM loaded")
+
+
+def final_through() -> date | None:
+    """The latest trading day whose bars are complete, or None if the build did not say.
+
+    A day fetched while the session was open has a real open but a provisional close.
+    """
+    info = paths().build_info
+    if not info.exists():
+        return None
+    value = json.loads(info.read_text()).get("final_through")
+    return date.fromisoformat(value) if value else None
 
 
 def connect(state: bool = True) -> duckdb.DuckDBPyConnection:

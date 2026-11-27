@@ -52,6 +52,19 @@ A hypothesis that looks good on history has proved very little. These rules are 
     (TSLA 2020 yes, TSLA 2022 no). `ingest.build_prices` applies a listed split only when the
     series shows the jump. Symbols outside split coverage may still contain raw split jumps.
 
+## The book
+
+- **A bet fills at a price that did not exist when it was placed**: the first open, or the
+  first close, strictly after `placed_at`. A close counts only once its day is final.
+- **Bets need an active hypothesis.** An idea must be written down and activated first.
+- **Fixed stake, no costs.** Every bet is the same virtual amount by default. There is no cash
+  limit, leverage, slippage or commission. The book is a scorecard, not an exchange.
+- **Forward and backtest arithmetic match.** `book` and `study` use the same entry and exit
+  rules, and a test holds them to the same trade for the same signal.
+- **A late signal is missed, not entered late.** If a trigger is seen after the entry the
+  backtest assumed, no bet is placed. Entering late would test a different strategy.
+- **Bets only move forward.** `settle` can run at any time, any number of times.
+
 ## Engineering rules
 
 - **Never commit to `main`.** Every change is a branch from `main` and a PR.
@@ -94,6 +107,7 @@ gobrrr/catalog.py  the starting set of sources, and requests for the owner
 gobrrr/almanac.py  calendar facts for a date (expiry weeks, moon phase)
 gobrrr/study.py    event studies: returns after a signal, against SPY, in and out of sample
 gobrrr/hypotheses.py  hypotheses, their change log, and every study run against them
+gobrrr/book.py     the simulated book: placing, filling, settling and scoring bets
 gobrrr/cli.py      the `brrr` command
 tests/             unit tests, no network
 data/              seed index CSVs from the owner (not committed)

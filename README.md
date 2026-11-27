@@ -20,7 +20,12 @@ Built so far:
   study: the return after each signal, against SPY, with the last 30 percent of history held
   out. Every study is recorded, and each result is graded supported, weak or unsupported.
 
-Still to come: the simulated book, the agent, and the web UI.
+- **The simulated book.** Bets of virtual dollars on active hypotheses, filled at the next
+  open or close after they are placed and held a fixed number of sessions. Each hypothesis
+  gets a forward record to set beside its backtest. A hypothesis with a signal query places
+  its own bets when the query fires.
+
+Still to come: the agent and the web UI.
 
 ## Setup
 
@@ -56,6 +61,15 @@ uv run brrr hypothesis add --title "Full moon dip" --horizon 3 --entry close \
     --sql "SELECT date, 'SPY' AS symbol, 'short' AS side FROM almanac WHERE moon_phase = 'full'"
 uv run brrr study --hypothesis 1
 uv run brrr hypothesis show 1
+```
+
+Bets:
+
+```
+uv run brrr hypothesis status 1 active --reason "worth a forward test"
+uv run brrr bet place --hypothesis 1 --symbol SPY --side short --reason "full moon tonight"
+uv run brrr book settle --triggers    # place trigger bets, then fill and close what is due
+uv run brrr book summary
 ```
 
 A signal query returns `date`, `symbol` and optionally `side`. It can read `prices`,
