@@ -1,3 +1,6 @@
+from datetime import date, timedelta
+
+import duckdb
 import pytest
 
 from gobrrr.config import paths
@@ -9,3 +12,62 @@ def var(tmp_path, monkeypatch):
     monkeypatch.setenv("GOBRRR_VAR", str(tmp_path / "var"))
     monkeypatch.setenv("GOBRRR_SEED", str(tmp_path / "seed"))
     return paths()
+
+
+def trading_days(count: int, start: date = date(2024, 1, 1)) -> list[date]:
+    days, day = [], start
+    while len(days) < count:
+        if day.weekday() < 5:
+            days.append(day)
+        day += timedelta(days=1)
+    return days
+
+
+@pytest.fixture
+def market_data(var):
+    """Twenty trading days of hand-checkable prices, written straight to the built files.
+
+    Session i (1-based): AAA opens at 10 + i and closes at 10.5 + i. BBB is flat at 50.
+    SPY is flat at 100 unless a test rewrites it with `write_prices`.
+    """
+    days = trading_days(20)
+    rows = []
+    for i, day in enumerate(days, start=1):
+        rows.append(("NYSE", "AAA", day, 10.0 + i, 10.5 + i))
+        rows.append(("NASDAQ", "BBB", day, 50.0, 50.0))
+        rows.append(("AMEX", "SPY", day, 100.0, 100.0))
+        rows.append(("INDEX", "DJI", day, 40000.0 + i, 40000.0 + i))
+    write_prices(var, rows)
+    return days
+
+
+def write_prices(var, rows) -> None:
+    """rows: (exchange, symbol, date, open, close)."""
+    var.var.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect()
+    con.execute(
+        "CREATE TABLE p (exchange VARCHAR, symbol VARCHAR, date DATE, open DOUBLE, close DOUBLE)"
+    )
+    con.executemany("INSERT INTO p VALUES (?, ?, ?, ?, ?)", rows)
+    con.execute(
+        f"COPY (SELECT exchange, symbol, date, open, greatest(open, close) AS high, "
+        f"least(open, close) AS low, close, 1e6 AS volume, close AS raw_close, "
+        f"1.0 AS split_factor FROM p ORDER BY exchange, symbol, date) "
+        f"TO '{var.prices}' (FORMAT parquet)"
+    )
+    con.execute(
+        f"COPY (SELECT DISTINCT date FROM p WHERE symbol = 'SPY' ORDER BY date) "
+        f"TO '{var.calendar}' (FORMAT parquet)"
+    )
+    con.execute(
+        f"COPY (SELECT exchange, symbol, symbol AS name, 'Equity' AS type, 1.0 AS close, "
+        f"1e8 AS dollar_volume, row_number() OVER () AS rank FROM "
+        f"(SELECT DISTINCT exchange, symbol FROM p WHERE exchange <> 'INDEX')) "
+        f"TO '{var.universe}' (FORMAT parquet)"
+    )
+    con.execute(
+        f"COPY (SELECT ''::VARCHAR AS exchange, ''::VARCHAR AS symbol, NULL::DATE AS effective, "
+        f"''::VARCHAR AS ratio, 1.0 AS multiplier WHERE false) "
+        f"TO '{var.applied_splits}' (FORMAT parquet)"
+    )
+    con.close()

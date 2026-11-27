@@ -8,7 +8,9 @@ import sys
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from gobrrr import catalog, db, ingest, market, sources
+import duckdb
+
+from gobrrr import catalog, db, hypotheses, ingest, market, sources, study
 from gobrrr.config import ALL_EXCHANGES, paths
 from gobrrr.eod import EodClient
 
@@ -101,7 +103,10 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_sql(args: argparse.Namespace) -> int:
-    columns, rows = market.query(args.query)
+    try:
+        columns, rows = market.query(args.query)
+    except (duckdb.Error, RuntimeError) as exc:
+        return _fail(exc)
     _print_table(columns, rows[: args.limit])
     if len(rows) > args.limit:
         print(f"... {len(rows) - args.limit} more rows (raise --limit)")
@@ -284,6 +289,158 @@ def cmd_request_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fail(exc: Exception) -> int:
+    print(f"error: {exc}", file=sys.stderr)
+    return 2
+
+
+def cmd_hypothesis_add(args: argparse.Namespace) -> int:
+    try:
+        hypothesis_id = hypotheses.create(
+            db.connect(),
+            title=args.title,
+            statement=args.statement,
+            horizon=args.horizon,
+            entry=args.entry,
+            trigger_sql=args.sql,
+            origin=args.origin,
+        )
+    except hypotheses.HypothesisError as exc:
+        return _fail(exc)
+    print(f"hypothesis #{hypothesis_id} recorded as an idea")
+    return 0
+
+
+def cmd_hypothesis_list(args: argparse.Namespace) -> int:
+    records = hypotheses.listing(db.connect(), args.status)
+    if not args.json:
+        for record in records:
+            record["mechanical"] = "yes" if record["trigger_sql"] else "no"
+            record["title"] = record["title"][:60]
+    columns = [
+        "id",
+        "status",
+        "origin",
+        "horizon",
+        "mechanical",
+        "studies",
+        "latest_grade",
+        "title",
+    ]
+    _emit(args, records, columns)
+    return 0
+
+
+def cmd_hypothesis_show(args: argparse.Namespace) -> int:
+    try:
+        record = hypotheses.detail(db.connect(), args.id)
+    except hypotheses.HypothesisError as exc:
+        return _fail(exc)
+    if args.json:
+        print(json.dumps(record, indent=1))
+        return 0
+    print(f"#{record['id']} [{record['status']}] {record['title']}")
+    print(f"  {record['statement']}")
+    print(f"  hold {record['horizon']} sessions, enter at {record['entry']}, by {record['origin']}")
+    if record["trigger_sql"]:
+        print(f"  trigger: {record['trigger_sql']}")
+    for entry in record["log"]:
+        print(f"  {entry['at']} {entry['author']:6} {entry['kind']:8} {entry['text']}")
+    return 0
+
+
+def cmd_hypothesis_status(args: argparse.Namespace) -> int:
+    try:
+        hypotheses.set_status(db.connect(), args.id, args.status, args.author, args.reason)
+    except hypotheses.HypothesisError as exc:
+        return _fail(exc)
+    print(f"hypothesis #{args.id} is now {args.status}")
+    return 0
+
+
+def cmd_hypothesis_note(args: argparse.Namespace) -> int:
+    try:
+        hypotheses.note(db.connect(), args.id, args.author, args.text)
+    except hypotheses.HypothesisError as exc:
+        return _fail(exc)
+    print(f"noted on hypothesis #{args.id}")
+    return 0
+
+
+def cmd_hypothesis_revise(args: argparse.Namespace) -> int:
+    try:
+        changed = hypotheses.revise(
+            db.connect(),
+            args.id,
+            args.author,
+            args.reason,
+            title=args.title,
+            statement=args.statement,
+            horizon=args.horizon,
+            entry=args.entry,
+            trigger_sql=args.sql,
+        )
+    except hypotheses.HypothesisError as exc:
+        return _fail(exc)
+    print(f"hypothesis #{args.id}: changed {', '.join(changed) or 'nothing'}")
+    return 0
+
+
+def _percent(value: float | None) -> str:
+    return "" if value is None else f"{value:+.2%}"
+
+
+def cmd_study(args: argparse.Namespace) -> int:
+    if args.hypothesis is None and not (args.sql and args.horizon):
+        return _fail(ValueError("give --hypothesis, or both --sql and --horizon"))
+    con = db.connect()
+    try:
+        duck = market.connect()
+        try:
+            result = hypotheses.run_study(
+                con, duck, args.hypothesis, args.sql, args.horizon, args.entry
+            )
+        finally:
+            duck.close()
+    except (hypotheses.HypothesisError, study.StudyError, RuntimeError) as exc:
+        return _fail(exc)
+    if args.json:
+        print(json.dumps(result, indent=1))
+        return 0
+    print(
+        f"study #{result['study_id']}: {result['grade'].upper()}  "
+        f"(hold {result['horizon']} sessions, enter at {result['entry']}, "
+        f"out of sample from {result['holdout_start']}, attempt {result['attempt']})"
+    )
+    segments = [("in sample", result["in_sample"]), ("out of sample", result["out_of_sample"])]
+    segments += [(year, stats) for year, stats in result["by_year"].items()]
+    table = []
+    for name, stats in segments:
+        t_stat = stats.get("t_stat")
+        table.append(
+            (
+                name,
+                stats["trades"],
+                stats["dates"],
+                _percent(stats.get("mean_return")),
+                _percent(stats.get("mean_excess")),
+                _percent(stats.get("median_excess")),
+                "" if stats.get("excess_hit_rate") is None else f"{stats['excess_hit_rate']:.0%}",
+                "" if t_stat is None else f"{t_stat:.2f}",
+            )
+        )
+    _print_table(
+        ["period", "trades", "days", "mean", "mean excess", "median excess", "beat SPY", "t"], table
+    )
+    if result["signals_not_completed"]:
+        print(f"{result['signals_not_completed']} signals had no entry or exit price")
+    for flag in result["flags"]:
+        print(f"flag: {flag}")
+    for caveat in result["caveats"]:
+        print(f"note: {caveat}")
+    return 0
+
+
 def _print_table(columns: list[str], rows: list[tuple]) -> None:
     def fmt(value: object) -> str:
         if isinstance(value, float):
@@ -373,6 +530,56 @@ def main(argv: list[str] | None = None) -> int:
     request_resolve.add_argument("--status", default="done", choices=["done", "declined"])
     request_resolve.add_argument("--note", default="")
     request_resolve.set_defaults(func=cmd_request_resolve)
+
+    hyp = commands.add_parser("hypothesis", help="hypotheses and their history")
+    hyp = hyp.add_subparsers(dest="hypothesis_command", required=True)
+    hyp_add = hyp.add_parser("add", help="write a hypothesis down before testing it")
+    hyp_add.add_argument("--title", required=True)
+    hyp_add.add_argument("--statement", required=True, help="if these signals, then this outcome")
+    hyp_add.add_argument("--horizon", type=int, required=True, help="trading sessions held")
+    hyp_add.add_argument("--entry", default="next_open", choices=study.ENTRIES)
+    hyp_add.add_argument("--sql", help="query returning date, symbol[, side] for the signal")
+    hyp_add.add_argument("--origin", default="agent", choices=hypotheses.ORIGINS)
+    hyp_add.set_defaults(func=cmd_hypothesis_add)
+    hyp_list = hyp.add_parser("list")
+    hyp_list.add_argument("--status", choices=hypotheses.STATUSES)
+    hyp_list.add_argument("--json", action="store_true")
+    hyp_list.set_defaults(func=cmd_hypothesis_list)
+    hyp_show = hyp.add_parser("show", help="one hypothesis with its log and studies")
+    hyp_show.add_argument("id", type=int)
+    hyp_show.add_argument("--json", action="store_true")
+    hyp_show.set_defaults(func=cmd_hypothesis_show)
+    hyp_status = hyp.add_parser("status", help="activate, pause or reject")
+    hyp_status.add_argument("id", type=int)
+    hyp_status.add_argument("status", choices=hypotheses.STATUSES)
+    hyp_status.add_argument("--reason", required=True)
+    hyp_status.add_argument("--author", default="agent", choices=hypotheses.ORIGINS)
+    hyp_status.set_defaults(func=cmd_hypothesis_status)
+    hyp_note = hyp.add_parser("note", help="add to the log")
+    hyp_note.add_argument("id", type=int)
+    hyp_note.add_argument("text")
+    hyp_note.add_argument("--author", default="agent", choices=hypotheses.ORIGINS)
+    hyp_note.set_defaults(func=cmd_hypothesis_note)
+    hyp_revise = hyp.add_parser("revise", help="change the definition; the old one is logged")
+    hyp_revise.add_argument("id", type=int)
+    hyp_revise.add_argument("--reason", required=True)
+    hyp_revise.add_argument("--title")
+    hyp_revise.add_argument("--statement")
+    hyp_revise.add_argument("--horizon", type=int)
+    hyp_revise.add_argument("--entry", choices=study.ENTRIES)
+    hyp_revise.add_argument("--sql")
+    hyp_revise.add_argument("--author", default="agent", choices=hypotheses.ORIGINS)
+    hyp_revise.set_defaults(func=cmd_hypothesis_revise)
+
+    study_cmd = commands.add_parser(
+        "study", help="backtest a signal query: returns after each signal, against SPY"
+    )
+    study_cmd.add_argument("--hypothesis", type=int, help="record the study against this id")
+    study_cmd.add_argument("--sql", help="query returning date, symbol[, side]")
+    study_cmd.add_argument("--horizon", type=int, help="trading sessions held")
+    study_cmd.add_argument("--entry", choices=study.ENTRIES)
+    study_cmd.add_argument("--json", action="store_true")
+    study_cmd.set_defaults(func=cmd_study)
 
     args = parser.parse_args(argv)
     return args.func(args)

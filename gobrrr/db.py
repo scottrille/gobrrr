@@ -77,6 +77,54 @@ MIGRATIONS = [
         resolution TEXT NOT NULL DEFAULT ''
     );
     """,
+    """
+    CREATE TABLE hypotheses (
+        id INTEGER PRIMARY KEY,
+        title TEXT NOT NULL,
+        -- "If these signals occur, then this outcome is likely": the claim in words.
+        statement TEXT NOT NULL,
+        -- idea | active | paused | rejected
+        status TEXT NOT NULL DEFAULT 'idea',
+        -- agent | human
+        origin TEXT NOT NULL DEFAULT 'agent',
+        -- Trading sessions a bet is held for.
+        horizon INTEGER NOT NULL,
+        -- next_open | close
+        entry TEXT NOT NULL DEFAULT 'next_open',
+        -- Optional query returning (date, symbol[, side]): the signal defined mechanically.
+        -- With it, the hypothesis can be backtested and can place its own bets.
+        trigger_sql TEXT,
+        -- First out-of-sample day. Fixed when first studied and never moved.
+        holdout_start TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    -- Everything that happens to a hypothesis, in order. Never edited.
+    CREATE TABLE hypothesis_log (
+        id INTEGER PRIMARY KEY,
+        hypothesis_id INTEGER NOT NULL REFERENCES hypotheses(id),
+        at TEXT NOT NULL,
+        author TEXT NOT NULL,
+        -- created | note | status | revision | study
+        kind TEXT NOT NULL,
+        text TEXT NOT NULL
+    );
+    CREATE INDEX hypothesis_log_hypothesis ON hypothesis_log (hypothesis_id, id);
+
+    -- Every backtest ever run, kept so the number of attempts is on the record.
+    CREATE TABLE studies (
+        id INTEGER PRIMARY KEY,
+        hypothesis_id INTEGER REFERENCES hypotheses(id),
+        created_at TEXT NOT NULL,
+        signal_sql TEXT NOT NULL,
+        horizon INTEGER NOT NULL,
+        entry TEXT NOT NULL,
+        grade TEXT NOT NULL,
+        result TEXT NOT NULL
+    );
+    CREATE INDEX studies_hypothesis ON studies (hypothesis_id, id);
+    """,
 ]
 
 
@@ -128,7 +176,7 @@ def rows(con: sqlite3.Connection, sql: str, *params: Any) -> list[dict[str, Any]
     return [decode(row) for row in con.execute(sql, params).fetchall()]
 
 
-JSON_COLUMNS = {"config", "symbols", "data"}
+JSON_COLUMNS = {"config", "symbols", "data", "result"}
 
 
 def decode(row: sqlite3.Row) -> dict[str, Any]:

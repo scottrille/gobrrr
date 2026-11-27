@@ -16,7 +16,11 @@ Built so far:
   a calendar almanac) fetched on a schedule into an event store. `brrr source seed` registers
   22 working sources, and files requests for the ones that need a key from you.
 
-Still to come: hypotheses and backtests, the simulated book, the agent, and the web UI.
+- **Hypotheses and backtests.** A hypothesis is written down, then tested with an event
+  study: the return after each signal, against SPY, with the last 30 percent of history held
+  out. Every study is recorded, and each result is graded supported, weak or unsupported.
+
+Still to come: the simulated book, the agent, and the web UI.
 
 ## Setup
 
@@ -44,6 +48,19 @@ uv run brrr events --since 6h    # what came in
 uv run brrr request list         # what the system needs from you
 ```
 
+Hypotheses:
+
+```
+uv run brrr hypothesis add --title "Full moon dip" --horizon 3 --entry close \
+    --statement "SPY is weak in the three sessions after a full moon" \
+    --sql "SELECT date, 'SPY' AS symbol, 'short' AS side FROM almanac WHERE moon_phase = 'full'"
+uv run brrr study --hypothesis 1
+uv run brrr hypothesis show 1
+```
+
+A signal query returns `date`, `symbol` and optionally `side`. It can read `prices`,
+`tradeable`, `indices`, `calendar`, `universe`, `almanac`, `events` and `event_symbols`.
+
 `make help` lists every target. `make check` is what CI runs.
 
 ## Data
@@ -54,6 +71,11 @@ uv run brrr request list         # what the system needs from you
 | `calendar` | days on which SPY traded |
 | `universe` | the tradeable set, ranked by dollar volume |
 | `splits` | the splits the build applied |
+| `tradeable` | `prices` for US listings, which is what a bet can be placed on |
+| `indices` | `prices` for index and breadth series, usable as signals only |
+| `almanac` | calendar facts for each trading day |
+| `events` | recorded signals, with `known_date` for use in studies |
+| `event_symbols` | events unnested to one row per symbol |
 
 The price history has known gaps (survivorship, no dividend adjustment). They are listed in
 `CLAUDE.md` under "Honest backtests".

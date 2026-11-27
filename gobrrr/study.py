@@ -1,0 +1,287 @@
+"""Event studies: what happened to a stock after a signal, across history.
+
+A study takes a query that returns one row per signal occurrence:
+
+    date    the day the signal was known (for recorded events, `known_date`)
+    symbol  a US listing
+    side    'long' or 'short' (optional, default 'long')
+
+and measures the return from entering after that day and holding for a number of trading
+sessions, against SPY over the same sessions.
+
+Entry rules:
+    next_open  buy at the open of the first trading day after `date`. Always honest.
+    close      buy at the close of `date` itself (or the next trading day if `date` is not
+               one). Honest only if the signal is known before that close, as calendar
+               facts are. The result carries a flag saying so.
+
+All arithmetic here is deterministic. The agent proposes the query; it does not get to
+compute or restate the result.
+"""
+
+from __future__ import annotations
+
+import math
+import statistics
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
+from typing import Any
+
+import duckdb
+
+from gobrrr.config import BENCHMARK
+
+ENTRIES = ("next_open", "close")
+SIDES = ("long", "short")
+MAX_HORIZON = 252
+# The share of trading days, counted from the start, that a hypothesis may be shaped on.
+IN_SAMPLE_SHARE = 0.7
+# Thresholds for the flags below.
+MIN_OUT_OF_SAMPLE_DATES = 30
+MIN_T_STAT = 2.0
+EXTREME_RETURN = 0.8
+
+CAVEATS = [
+    "History holds only symbols listed today, which flatters long-side results.",
+    "Dividends are not included in returns.",
+    "No trading costs are modelled.",
+]
+
+
+class StudyError(ValueError):
+    pass
+
+
+@dataclass
+class Trade:
+    date: date
+    symbol: str
+    side: str
+    entry_date: date
+    exit_date: date
+    entry_price: float
+    exit_price: float
+    ret: float  # signed by side: positive means the bet made money
+    excess: float  # signed return over the benchmark's signed return
+
+
+def default_holdout_start(con: duckdb.DuckDBPyConnection) -> date:
+    """The first out-of-sample day: IN_SAMPLE_SHARE of the way through the calendar."""
+    row = con.execute(
+        f"SELECT date FROM calendar WHERE i = (SELECT CAST(max(i) * {IN_SAMPLE_SHARE} AS INT) + 1 "
+        "FROM calendar)"
+    ).fetchone()
+    if not row:
+        raise StudyError("the trading calendar is empty")
+    return row[0]
+
+
+def trades_for(
+    con: duckdb.DuckDBPyConnection, sql: str, horizon: int, entry: str = "next_open"
+) -> tuple[list[Trade], int]:
+    """Resolve signal rows into completed trades. Returns (trades, signals not completed).
+
+    A signal is not completed when its symbol has no price on the entry or exit day: too
+    recent to have run its horizon, not a US listing, or missing from the data.
+    """
+    if entry not in ENTRIES:
+        raise StudyError(f"entry must be one of {', '.join(ENTRIES)}")
+    if not 1 <= horizon <= MAX_HORIZON:
+        raise StudyError(f"horizon must be between 1 and {MAX_HORIZON} trading days")
+    sql = sql.strip().rstrip(";").strip()
+    if not sql:
+        raise StudyError("the signal query is empty")
+    try:
+        # Wrapping in a subquery means only a single SELECT can run.
+        columns = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM ({sql})").fetchall()]
+    except duckdb.Error as exc:
+        raise StudyError(f"signal query failed: {exc}") from None
+    lower = {c.lower() for c in columns}
+    if not {"date", "symbol"} <= lower:
+        raise StudyError("the signal query must return columns named date and symbol")
+    side = "lower(CAST(side AS VARCHAR))" if "side" in lower else "'long'"
+    try:
+        con.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _signals AS
+            SELECT DISTINCT CAST(date AS DATE) AS date, upper(CAST(symbol AS VARCHAR)) AS symbol,
+                   {side} AS side
+            FROM ({sql}) WHERE date IS NOT NULL AND symbol IS NOT NULL
+            """
+        )
+    except duckdb.Error as exc:
+        raise StudyError(f"signal query failed: {exc}") from None
+    bad = con.execute(
+        "SELECT DISTINCT side FROM _signals WHERE side IS NULL OR side NOT IN ('long', 'short')"
+    ).fetchall()
+    if bad:
+        raise StudyError(f"side must be 'long' or 'short', got {bad[0][0]!r}")
+    total = con.execute("SELECT count(*) FROM _signals").fetchone()
+    signals = total[0] if total else 0
+
+    if entry == "next_open":
+        # First trading day strictly after the signal date; hold `horizon` sessions.
+        entry_i = "(SELECT count(*) FROM calendar c WHERE c.date <= s.date) + 1"
+        exit_i = f"entry_i + {horizon - 1}"
+        price = "open"
+    else:
+        # The signal date's own close, or the next trading day's if it is not one.
+        entry_i = "(SELECT min(c.i) FROM calendar c WHERE c.date >= s.date)"
+        exit_i = f"entry_i + {horizon}"
+        price = "close"
+    bench_ex, bench_sym = BENCHMARK
+    rows = con.execute(
+        f"""
+        WITH px AS (
+            SELECT t.symbol, c.i, t.date, t.open, t.close
+            FROM tradeable t JOIN calendar c USING (date)
+        ), bench AS (
+            SELECT c.i, p.open, p.close FROM prices p JOIN calendar c USING (date)
+            WHERE p.exchange = '{bench_ex}' AND p.symbol = '{bench_sym}'
+        ), placed AS (
+            SELECT s.*, {entry_i} AS entry_i FROM _signals s
+        ), spans AS (
+            SELECT *, {exit_i} AS exit_i FROM placed
+        )
+        SELECT s.date, s.symbol, s.side, pe.date, px.date, pe.{price}, px.close,
+               px.close / pe.{price} - 1, bx.close / be.{price} - 1
+        FROM spans s
+        JOIN px pe ON pe.symbol = s.symbol AND pe.i = s.entry_i
+        JOIN px ON px.symbol = s.symbol AND px.i = s.exit_i
+        JOIN bench be ON be.i = s.entry_i
+        JOIN bench bx ON bx.i = s.exit_i
+        WHERE pe.{price} > 0 AND px.close > 0 AND be.{price} > 0
+        ORDER BY pe.date, s.symbol, s.side
+        """
+    ).fetchall()
+    trades = []
+    for when, symbol, which, entry_date, exit_date, entry_px, exit_px, ret, bench in rows:
+        sign = 1.0 if which == "long" else -1.0
+        trades.append(
+            Trade(
+                date=when,
+                symbol=symbol,
+                side=which,
+                entry_date=entry_date,
+                exit_date=exit_date,
+                entry_price=entry_px,
+                exit_price=exit_px,
+                ret=sign * ret,
+                excess=sign * (ret - bench),
+            )
+        )
+    return trades, signals - len(trades)
+
+
+def summarize(trades: list[Trade]) -> dict[str, Any]:
+    """Statistics for a set of trades.
+
+    Signals that fire on the same day are not independent, so the t statistic is computed
+    on per-day average excess returns, not on individual trades.
+    """
+    if not trades:
+        return {"trades": 0, "dates": 0}
+    by_day: dict[date, list[float]] = defaultdict(list)
+    for trade in trades:
+        by_day[trade.entry_date].append(trade.excess)
+    daily = [statistics.fmean(values) for values in by_day.values()]
+    t_stat = None
+    if len(daily) >= 2:
+        spread = statistics.stdev(daily)
+        if spread > 0:
+            t_stat = statistics.fmean(daily) / (spread / math.sqrt(len(daily)))
+    returns = [t.ret for t in trades]
+    excess = [t.excess for t in trades]
+    return {
+        "trades": len(trades),
+        "dates": len(daily),
+        "mean_return": statistics.fmean(returns),
+        "median_return": statistics.median(returns),
+        "hit_rate": sum(r > 0 for r in returns) / len(returns),
+        "mean_excess": statistics.fmean(excess),
+        "median_excess": statistics.median(excess),
+        "excess_hit_rate": sum(x > 0 for x in excess) / len(excess),
+        "t_stat": t_stat,
+    }
+
+
+def assess(in_sample: dict[str, Any], out_of_sample: dict[str, Any]) -> tuple[str, list[str]]:
+    """Grade the evidence and list what is wrong with it. Returns (grade, flags).
+
+    supported    the effect holds out of sample with enough independent days behind it
+    weak         the out-of-sample direction agrees but the evidence is thin
+    unsupported  nothing out of sample, or it points the other way
+    """
+    flags = []
+    if not out_of_sample["trades"] or not in_sample["trades"]:
+        missing = "out-of-sample" if not out_of_sample["trades"] else "in-sample"
+        return "unsupported", [f"no {missing} trades"]
+    agrees = (in_sample["mean_excess"] > 0) == (out_of_sample["mean_excess"] > 0)
+    if not agrees:
+        flags.append("out-of-sample excess return has the opposite sign to in-sample")
+    if out_of_sample["mean_excess"] <= 0:
+        flags.append("out-of-sample excess return is not positive")
+    thin = out_of_sample["dates"] < MIN_OUT_OF_SAMPLE_DATES
+    if thin:
+        flags.append(
+            f"only {out_of_sample['dates']} out-of-sample days "
+            f"(want {MIN_OUT_OF_SAMPLE_DATES} or more)"
+        )
+    weak_t = (out_of_sample["t_stat"] or 0.0) < MIN_T_STAT
+    if weak_t:
+        flags.append(f"out-of-sample t statistic is below {MIN_T_STAT:g}")
+    if not agrees or out_of_sample["mean_excess"] <= 0:
+        return "unsupported", flags
+    return ("weak" if thin or weak_t else "supported"), flags
+
+
+def run(
+    con: duckdb.DuckDBPyConnection,
+    sql: str,
+    horizon: int,
+    entry: str = "next_open",
+    holdout_start: date | None = None,
+) -> dict[str, Any]:
+    """Run an event study and return a JSON-ready result."""
+    holdout_start = holdout_start or default_holdout_start(con)
+    trades, incomplete = trades_for(con, sql, horizon, entry)
+    in_sample = [t for t in trades if t.entry_date < holdout_start]
+    out_of_sample = [t for t in trades if t.entry_date >= holdout_start]
+    summary_in, summary_out = summarize(in_sample), summarize(out_of_sample)
+    grade, flags = assess(summary_in, summary_out)
+    if entry == "close":
+        flags.append("same-day close entry: honest only if the signal is known before the close")
+    extreme = sum(abs(t.ret) > EXTREME_RETURN for t in trades)
+    if extreme:
+        flags.append(
+            f"{extreme} trades moved more than {EXTREME_RETURN:.0%}: check for unadjusted splits"
+        )
+    by_year: dict[int, list[Trade]] = defaultdict(list)
+    for trade in trades:
+        by_year[trade.entry_date.year].append(trade)
+    return {
+        "horizon": horizon,
+        "entry": entry,
+        "holdout_start": holdout_start.isoformat(),
+        "signals_not_completed": incomplete,
+        "grade": grade,
+        "flags": flags,
+        "caveats": CAVEATS,
+        "all": summarize(trades),
+        "in_sample": summary_in,
+        "out_of_sample": summary_out,
+        "by_year": {str(year): summarize(by_year[year]) for year in sorted(by_year)},
+        "sample_trades": [
+            {
+                "date": t.date.isoformat(),
+                "symbol": t.symbol,
+                "side": t.side,
+                "entry_date": t.entry_date.isoformat(),
+                "exit_date": t.exit_date.isoformat(),
+                "return": round(t.ret, 5),
+                "excess": round(t.excess, 5),
+            }
+            for t in trades[-10:]
+        ],
+    }
