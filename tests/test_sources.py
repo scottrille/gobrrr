@@ -40,18 +40,33 @@ EDGAR = b"""<?xml version="1.0" encoding="ISO-8859-1" ?>
 TICKERS = json.dumps({"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}).encode()
 
 
-def http_for(routes: dict[str, httpx.Response | bytes], public=lambda host: True) -> sources.Http:
+PUBLIC, PRIVATE = "93.184.216.34", "127.0.0.1"
+
+
+class RecordingHttp(sources.Http):
+    seen: list[httpx.Request]
+
+
+def http_for(
+    routes: dict[str, httpx.Response | bytes], resolve=lambda host: [PUBLIC]
+) -> RecordingHttp:
+    """An Http served from a dict of URL prefix -> response. Records requests on `.seen`."""
+    seen: list[httpx.Request] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        # The client connects to a checked address; the name it wanted is in the Host header.
+        url = f"{request.url.scheme}://{request.headers['host']}{request.url.raw_path.decode()}"
         for prefix, response in routes.items():
-            if str(request.url).startswith(prefix):
-                return (
-                    httpx.Response(200, content=response)
-                    if isinstance(response, bytes)
-                    else response
-                )
+            if url.startswith(prefix):
+                if isinstance(response, bytes):
+                    return httpx.Response(200, content=response)
+                return response
         return httpx.Response(404)
 
-    return sources.Http(transport=httpx.MockTransport(handler), host_check=public)
+    http = RecordingHttp(transport=httpx.MockTransport(handler), resolve=resolve)
+    http.seen = seen
+    return http
 
 
 # ----------------------------------------------------------------------- fetchers
@@ -166,36 +181,110 @@ def test_almanac_source_emits_one_event_for_the_day():
 # --------------------------------------------------------------------------- http
 
 
-def test_http_refuses_private_hosts_and_bad_schemes():
-    http = http_for({"http": b"x"}, public=lambda host: host == "ok.test")
+def by_name(table: dict[str, list[str]]):
+    return lambda host: table.get(host, [])
+
+
+def test_http_refuses_private_hosts_and_bad_urls():
+    names = {"ok.test": [PUBLIC], "intranet.test": ["10.0.0.8"], "mixed.test": [PUBLIC, PRIVATE]}
+    http = http_for({"http": b"x"}, resolve=by_name(names))
     assert http.get("https://ok.test/") == b"x"
-    with pytest.raises(sources.SourceError, match="non-public host"):
-        http.get("http://intranet.test/")
-    with pytest.raises(sources.SourceError, match="http or https"):
-        http.get("file:///etc/passwd")
+    refused = [
+        "http://intranet.test/",
+        "http://mixed.test/",  # one private answer among public ones is enough to refuse
+        "http://unresolvable.test/",
+        "http://127.0.0.1/",
+        "http://user:pw@ok.test/",
+    ]
+    for url in refused:
+        with pytest.raises(sources.SourceError, match="non-public host|credentials"):
+            http.get(url)
+    for url in ("file:///etc/passwd", "ftp://ok.test/", "/etc/passwd", "http://"):
+        with pytest.raises(sources.SourceError, match="http or https|valid URL"):
+            http.get(url)
+    assert len(http.seen) == 1  # nothing was sent for any refused URL
 
 
-def test_http_checks_redirect_targets():
-    redirect = httpx.Response(302, headers={"Location": "http://169.254.169.254/latest"})
-    http = http_for(
-        {"https://ok.test": redirect, "http://169.254": b"secret"}, public=lambda h: h == "ok.test"
+def test_http_connects_to_the_address_it_checked():
+    """DNS rebinding: a name that resolves public when checked and local when connected."""
+    answers = iter([[PUBLIC], [PRIVATE], [PRIVATE]])
+    http = http_for({"https://rebind.test": b"x"}, resolve=lambda host: next(answers))
+    assert http.get("https://rebind.test/admin?x=1", headers={"X-Token": "t"}) == b"x"
+    (request,) = http.seen
+    # The request went to the checked address, with the name kept for Host and TLS.
+    assert request.url.host == PUBLIC
+    assert request.headers["host"] == "rebind.test"
+    assert request.extensions["sni_hostname"] == "rebind.test"
+    # The name was resolved exactly once: there was no second lookup to poison.
+    assert next(answers) == [PRIVATE]
+
+
+def test_http_prefers_ipv4_and_falls_back_across_checked_addresses(monkeypatch):
+    monkeypatch.setattr(
+        sources.socket,
+        "getaddrinfo",
+        lambda host, port: [(0, 0, 0, "", ("2606:4700::1", 0)), (0, 0, 0, "", ("8.8.4.4", 0))],
     )
+    assert sources.resolve_host("dual.test") == ["8.8.4.4", "2606:4700::1"]
+
+    attempts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.url.host)
+        if request.url.host == "8.8.4.4":
+            raise httpx.ConnectError("no route")
+        return httpx.Response(200, content=b"ok")
+
+    http = sources.Http(transport=httpx.MockTransport(handler))
+    assert http.get("https://dual.test/") == b"ok"
+    assert attempts == ["8.8.4.4", "2606:4700::1"]
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route")
+
+    with pytest.raises(sources.SourceError, match="ConnectError fetching dual.test"):
+        sources.Http(transport=httpx.MockTransport(refuse)).get("https://dual.test/")
+
+
+def test_http_checks_every_redirect_hop():
+    names = {"ok.test": [PUBLIC], "other.test": [PUBLIC], "internal.test": ["169.254.169.254"]}
+    routes = {
+        "https://ok.test/a": httpx.Response(302, headers={"Location": "/b"}),
+        "https://ok.test/b": httpx.Response(301, headers={"Location": "https://other.test/c"}),
+        "https://other.test/c": b"done",
+        "https://ok.test/evil": httpx.Response(302, headers={"Location": "http://internal.test/"}),
+        "https://ok.test/loop": httpx.Response(302, headers={"Location": "/loop"}),
+    }
+    http = http_for(routes, resolve=by_name(names))
+    assert http.get("https://ok.test/a", headers={"X-Token": "t"}) == b"done"
+    first, second, third = http.seen
+    assert (first.headers.get("x-token"), second.headers.get("x-token")) == ("t", "t")
+    assert "x-token" not in third.headers  # not passed on to a different host
     with pytest.raises(sources.SourceError, match="non-public host"):
-        http.get("https://ok.test/")
+        http.get("https://ok.test/evil")
+    with pytest.raises(sources.SourceError, match="too many redirects"):
+        http.get("https://ok.test/loop")
 
 
 @pytest.mark.parametrize(
-    ("host", "public"),
+    ("address", "public"),
     [
         ("127.0.0.1", False),
         ("10.0.0.8", False),
         ("169.254.169.254", False),
         ("::1", False),
+        ("::ffff:127.0.0.1", False),
+        ("not an address", False),
         ("8.8.8.8", True),
     ],
 )
-def test_public_host_check(host, public):
-    assert sources._is_public_host(host) is public
+def test_public_address_check(address, public):
+    assert sources._is_public(address) is public
+
+
+def test_literal_addresses_resolve_without_dns():
+    assert sources.resolve_host("127.0.0.1") == ["127.0.0.1"]
+    assert sources.resolve_host("2130706433") == ["127.0.0.1"]  # decimal form of loopback
 
 
 class _Stream:
@@ -214,7 +303,7 @@ def test_http_checks_the_address_actually_connected_to(peer, allowed):
     if allowed:
         assert http.get("https://x.test/") == b"x"
     else:
-        with pytest.raises(sources.SourceError, match="non-public address"):
+        with pytest.raises(sources.SourceError, match="non-public host"):
             http.get("https://x.test/")
 
 
@@ -237,7 +326,7 @@ def test_http_errors_are_reported_without_the_query_string():
     def boom(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError(f"cannot reach {request.url}")
 
-    http = sources.Http(transport=httpx.MockTransport(boom), host_check=lambda h: True)
+    http = sources.Http(transport=httpx.MockTransport(boom), resolve=lambda host: [PUBLIC])
     with pytest.raises(sources.SourceError) as caught:
         http.get("https://x.test/feed?token=SECRET")
     assert "SECRET" not in str(caught.value)

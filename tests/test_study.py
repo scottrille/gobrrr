@@ -410,16 +410,114 @@ def test_studies_are_recorded_and_attempts_counted(market_data):
     first = hypotheses.run_study(con, duck, hid)
     assert first["attempt"] == 1
     assert not any("attempt" in flag for flag in first["flags"])
-    second = hypotheses.run_study(con, duck, hid, horizon=2)
+    hypotheses.revise(con, hid, "agent", "try two sessions", horizon=2)
+    second = hypotheses.run_study(con, duck, hid)
     assert second["attempt"] == 2
     assert any("attempt 2" in flag for flag in second["flags"])
 
     record = hypotheses.detail(con, hid)
     assert [s["horizon"] for s in record["studies"]] == [1, 2]
     assert record["studies"][0]["result"]["out_of_sample"]["trades"] == 5
-    assert [e["kind"] for e in record["log"]] == ["created", "study", "study"]
+    assert [e["kind"] for e in record["log"]] == ["created", "study", "revision", "study"]
     (listed,) = hypotheses.listing(con)
     assert (listed["studies"], listed["latest_grade"]) == (2, second["grade"])
+
+
+def test_a_hypothesis_study_cannot_be_run_on_a_different_definition(market_data):
+    days = market_data
+    con, duck = db.connect(), market.connect()
+    own = " UNION ALL ".join(signal((day, "BBB")) for day in days[:18])  # BBB is flat
+    flattering = " UNION ALL ".join(signal((day, "AAA")) for day in days[:18])
+    hid = new_hypothesis(con, trigger_sql=own)
+    overrides = [
+        lambda: hypotheses.run_study(con, duck, hid, sql=flattering),
+        lambda: hypotheses.run_study(con, duck, hid, horizon=5),
+        lambda: hypotheses.run_study(con, duck, hid, entry="close"),
+    ]
+    for attempt in overrides:
+        with pytest.raises(hypotheses.HypothesisError, match="uses its own"):
+            attempt()
+    assert db.rows(con, "SELECT count(*) AS n FROM studies") == [{"n": 0}]
+    # Restating the definition unchanged is fine.
+    assert hypotheses.run_study(con, duck, hid, sql=own, horizon=1)["attempt"] == 1
+
+
+def test_latest_grade_is_for_the_current_definition_only(market_data):
+    days = market_data
+    con, duck = db.connect(), market.connect()
+    sql = " UNION ALL ".join(signal((day, "AAA")) for day in days[:18])
+    hid = new_hypothesis(con, trigger_sql=sql)
+    hypotheses.run_study(con, duck, hid)
+    assert hypotheses.listing(con)[0]["latest_grade"] == "weak"
+    hypotheses.revise(con, hid, "agent", "different signal", trigger_sql=signal((days[2], "BBB")))
+    # The old grade belonged to the old query. It must not sit beside the new one.
+    listed = hypotheses.listing(con)[0]
+    assert (listed["latest_grade"], listed["studies"]) == (None, 1)
+
+
+# -------------------------------------------------------------------- look-ahead
+
+
+PEEKING = (
+    "SELECT date, symbol FROM (SELECT date, symbol, close, "
+    "lead(close, 1) OVER (PARTITION BY symbol ORDER BY date) AS tomorrow "
+    "FROM tradeable WHERE symbol = 'AAA') WHERE tomorrow > close"
+)
+HONEST = (
+    "SELECT date, symbol FROM (SELECT date, symbol, close, "
+    "lag(close, 1) OVER (PARTITION BY symbol ORDER BY date) AS yesterday "
+    "FROM tradeable WHERE symbol = 'AAA') WHERE close > yesterday"
+)
+
+
+def test_a_query_that_reads_the_future_is_graded_invalid(market_data):
+    result = study.run(market.connect(), PEEKING, horizon=1)
+    assert result["grade"] == "invalid"
+    assert result["flags"][0].startswith("look-ahead:")
+    # The numbers it would otherwise have earned look fine, which is the danger.
+    assert result["all"]["mean_return"] > 0
+
+
+def test_a_query_that_only_looks_back_is_not_flagged(market_data):
+    result = study.run(market.connect(), HONEST, horizon=1)
+    assert result["grade"] != "invalid"
+    assert not any("look-ahead" in flag for flag in result["flags"])
+    con = market.connect()
+    study.trades_for(con, HONEST, horizon=1)
+    changed, sampled = study.lookahead_dates(con, HONEST)
+    assert changed == [] and sampled > 0
+
+
+def test_look_ahead_through_recorded_events_is_caught(market_data):
+    days = market_data
+    state = db.connect()
+    source_id = sources.add_source(state, "feed", "Feed", "almanac")
+    noon = [datetime(d.year, d.month, d.day, 17, 0, tzinfo=UTC) for d in days]
+    sources.store_events(
+        state,
+        source_id,
+        [sources.Event(str(i), when, "news", symbols=["AAA"]) for i, when in enumerate(noon)],
+    )
+    con = market.connect()
+    honest = "SELECT known_date AS date, symbol FROM event_symbols"
+    # Dates a signal by tomorrow's event: it knows about news a day early.
+    early = "SELECT known_date - INTERVAL 1 DAY AS date, symbol FROM event_symbols"
+    assert study.run(con, honest, horizon=1)["grade"] != "invalid"
+    assert study.run(con, early, horizon=1)["grade"] == "invalid"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT date, symbol FROM main.tradeable",
+        "SELECT date, symbol FROM memory.main.tradeable",
+        "SELECT date, symbol FROM query_table('tradeable')",
+        "SELECT * FROM query('SELECT date, symbol FROM tradeable')",
+    ],
+)
+def test_ways_around_the_look_ahead_check_are_refused(market_data, sql):
+    with pytest.raises(study.StudyError, match="bare names"):
+        study.trades_for(market.connect(), sql, horizon=1)
 
 
 def test_holdout_is_fixed_at_the_first_study(market_data, var):

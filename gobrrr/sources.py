@@ -25,7 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import feedparser
 import httpx
@@ -61,72 +61,123 @@ class Event:
 # ----------------------------------------------------------------------------- http
 
 
-def _is_public_host(host: str) -> bool:
+def resolve_host(host: str) -> list[str]:
+    """Every address a host name resolves to. Empty if it does not resolve."""
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError:
+        return []
+    # IPv4 first: many machines resolve IPv6 addresses they have no route to.
+    return sorted({str(info[4][0]) for info in infos}, key=lambda a: (":" in a, a))
+
+
+def _is_public(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address).is_global
+    except ValueError:
         return False
-    addresses = {info[4][0] for info in infos}
-    return bool(addresses) and all(ipaddress.ip_address(a).is_global for a in addresses)
 
 
 class Http:
-    """A small HTTP client for sources: public hosts only, capped response size."""
+    """A small HTTP client for sources: public hosts only, capped response size.
+
+    A host name is resolved once, every address it resolves to must be public, and the
+    connection is then made to one of those checked addresses. Resolving again at connect
+    time would let a hostile DNS server pass the check with a public address and then hand
+    the connection a local one. Redirects are followed by hand so each hop gets the same
+    treatment.
+    """
+
+    MAX_REDIRECTS = 5
 
     def __init__(
         self,
         transport: httpx.BaseTransport | None = None,
-        host_check: Callable[[str], bool] = _is_public_host,
+        resolve: Callable[[str], list[str]] = resolve_host,
     ) -> None:
-        self._host_check = host_check
+        self._resolve = resolve
         self._client = httpx.Client(
             transport=transport,
             timeout=30.0,
-            follow_redirects=True,
-            max_redirects=5,
+            follow_redirects=False,
             headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
-            # Runs for every request, redirects included.
-            event_hooks={"request": [self._check]},
         )
 
-    def _check(self, request: httpx.Request) -> None:
-        if request.url.scheme not in ("http", "https"):
-            raise SourceError(f"refusing non-http URL scheme {request.url.scheme!r}")
-        if not self._host_check(request.url.host):
-            raise SourceError(f"refusing non-public host {request.url.host!r}")
+    def _pinned(self, url: str) -> tuple[list[httpx.URL], str, str]:
+        """Return (the URL once per checked address, the Host header, the host name)."""
+        try:
+            parsed = httpx.URL(url)
+        except (httpx.InvalidURL, ValueError):
+            raise SourceError("not a valid URL") from None
+        if parsed.scheme not in ("http", "https") or not parsed.host:
+            raise SourceError("source URLs must be http or https")
+        if parsed.userinfo:
+            raise SourceError("source URLs must not carry credentials")
+        addresses = self._resolve(parsed.host)
+        if not addresses or not all(_is_public(a) for a in addresses):
+            raise SourceError(f"refusing non-public host {parsed.host!r}")
+        host_header = parsed.netloc.decode("ascii")
+        return [parsed.copy_with(host=a) for a in addresses], host_header, parsed.host
 
     @staticmethod
-    def _check_peer(response: httpx.Response) -> None:
-        """Refuse a response that came from a non-public address.
-
-        The hook above checks what the name resolved to, but the connection resolves it
-        again, and a hostile DNS server can answer differently the second time. This checks
-        the address actually connected to, before any of the body is read or stored.
-        """
+    def _check_peer(response: httpx.Response, name: str) -> None:
+        """Second line of defence: the address actually connected to must be public too."""
         stream = response.extensions.get("network_stream")
         peer = stream.get_extra_info("server_addr") if stream else None
-        if peer and not ipaddress.ip_address(peer[0]).is_global:
-            raise SourceError(
-                f"refusing response from non-public address for {response.url.host!r}"
-            )
+        if peer and not _is_public(str(peer[0])):
+            raise SourceError(f"refusing non-public host {name!r}")
 
     def get(self, url: str, headers: dict[str, str] | None = None) -> bytes:
-        if urlsplit(url).scheme not in ("http", "https"):
-            raise SourceError("source URLs must be http or https")
-        try:
-            with self._client.stream("GET", url, headers=headers) as response:
-                self._check_peer(response)
-                if response.status_code != 200:
-                    raise SourceError(f"HTTP {response.status_code} from {response.url.host}")
-                chunks, size = [], 0
-                for chunk in response.iter_bytes():
-                    size += len(chunk)
-                    if size > MAX_RESPONSE_BYTES:
-                        raise SourceError(f"response over {MAX_RESPONSE_BYTES} bytes")
-                    chunks.append(chunk)
-                return b"".join(chunks)
-        except httpx.HTTPError as exc:
-            raise SourceError(f"{type(exc).__name__} fetching {urlsplit(url).netloc}") from None
+        for _ in range(self.MAX_REDIRECTS + 1):
+            candidates, host_header, name = self._pinned(url)
+            outcome = self._get_one(candidates, host_header, name, headers)
+            if isinstance(outcome, bytes):
+                return outcome
+            # A redirect. Headers given for one host are not passed on to another.
+            url = urljoin(url, outcome)
+            if urlsplit(url).hostname != name:
+                headers = None
+        raise SourceError("too many redirects")
+
+    def _get_one(
+        self,
+        candidates: list[httpx.URL],
+        host_header: str,
+        name: str,
+        headers: dict[str, str] | None,
+    ) -> bytes | str:
+        """Fetch from the first checked address that accepts a connection.
+
+        Returns the body, or the Location of a redirect.
+        """
+        for index, pinned in enumerate(candidates):
+            try:
+                with self._client.stream(
+                    "GET",
+                    pinned,
+                    headers={**(headers or {}), "Host": host_header},
+                    # Certificates are verified against the name, not the address.
+                    extensions={"sni_hostname": name},
+                ) as response:
+                    self._check_peer(response, name)
+                    if response.is_redirect and response.headers.get("location"):
+                        return str(response.headers["location"])
+                    if response.status_code != 200:
+                        raise SourceError(f"HTTP {response.status_code} from {name}")
+                    chunks, size = [], 0
+                    for chunk in response.iter_bytes():
+                        size += len(chunk)
+                        if size > MAX_RESPONSE_BYTES:
+                            raise SourceError(f"response over {MAX_RESPONSE_BYTES} bytes")
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # Nothing was sent. Try the next address, all of which passed the same check.
+                if index == len(candidates) - 1:
+                    raise SourceError(f"{type(exc).__name__} fetching {name}") from None
+            except httpx.HTTPError as exc:
+                raise SourceError(f"{type(exc).__name__} fetching {name}") from None
+        raise SourceError(f"no address for {name}")
 
     def close(self) -> None:
         self._client.close()

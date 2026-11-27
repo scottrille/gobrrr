@@ -22,6 +22,7 @@ compute or restate the result.
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass
@@ -42,6 +43,18 @@ IN_SAMPLE_SHARE = 0.7
 MIN_OUT_OF_SAMPLE_DATES = 30
 MIN_T_STAT = 2.0
 EXTREME_RETURN = 0.8
+# Signal dates re-run with later data hidden, to catch queries that read the future.
+LOOKAHEAD_SAMPLES = 12
+# Tables whose rows carry a date, and the column that says when each row became known.
+_DATED_TABLES = {
+    "prices": "date",
+    "tradeable": "date",
+    "indices": "date",
+    "events": "known_date",
+    "event_symbols": "known_date",
+}
+# A schema-qualified name or a query-by-string function would reach past the hidden data.
+_BYPASS = re.compile(r"\b(main|memory|temp|system|pg_catalog)\s*\.|\bquery(_table)?\s*\(", re.I)
 
 CAVEATS = [
     "History holds only symbols listed today, which flatters long-side results.",
@@ -92,6 +105,11 @@ def trades_for(
         raise StudyError(f"horizon must be between 1 and {MAX_HORIZON} trading days")
     if not sql.strip():
         raise StudyError("the signal query is empty")
+    if _BYPASS.search(sql):
+        raise StudyError(
+            "signal query failed: refer to tables by their bare names (no schema prefix, "
+            "no query() or query_table())"
+        )
     try:
         # One parsed SELECT only. Without this a query could close the wrapping parenthesis
         # itself and run further statements, such as replacing the price views.
@@ -176,6 +194,48 @@ def trades_for(
     return trades, signals - len(trades)
 
 
+def lookahead_dates(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[list[date], int]:
+    """Find signals that depend on data from after their own date.
+
+    Takes a sample of the signal dates. For each, runs the query again with every dated
+    table cut off at that date, and compares the signals for that date with the full run.
+    A query that only looks backwards gives the same answer both times. Returns (the
+    sampled dates whose signals changed, how many dates were sampled).
+
+    Call after trades_for, which leaves the full run's signals in `_signals`. This is a
+    spot check on a sample, not a proof: it catches a query that reads the future
+    systematically, and can miss one that does so on a few dates only.
+    """
+    sql = market.single_select(sql)
+    dates = [
+        r[0] for r in con.execute("SELECT DISTINCT date FROM _signals ORDER BY date").fetchall()
+    ]
+    if not dates:
+        return [], 0
+    step = max(1, len(dates) // LOOKAHEAD_SAMPLES)
+    sample = dates[step // 2 :: step][:LOOKAHEAD_SAMPLES]
+    columns = {r[0].lower() for r in con.execute(f"DESCRIBE SELECT * FROM (\n{sql}\n)").fetchall()}
+    side = "lower(CAST(side AS VARCHAR))" if "side" in columns else "'long'"
+    changed = []
+    for day in sample:
+        hidden = ", ".join(
+            f"{table} AS (SELECT * FROM main.{table} WHERE {column} <= DATE '{day}')"
+            for table, column in _DATED_TABLES.items()
+        )
+        try:
+            seen = con.execute(
+                f"WITH {hidden} SELECT DISTINCT upper(CAST(symbol AS VARCHAR)), {side} "
+                f"FROM (\n{sql}\n) WHERE CAST(date AS DATE) = DATE '{day}' AND symbol IS NOT NULL"
+            ).fetchall()
+        except duckdb.Error:
+            changed.append(day)
+            continue
+        full = con.execute("SELECT symbol, side FROM _signals WHERE date = ?", [day]).fetchall()
+        if set(seen) != set(full):
+            changed.append(day)
+    return changed, len(sample)
+
+
 def summarize(trades: list[Trade]) -> dict[str, Any]:
     """Statistics for a set of trades.
 
@@ -214,6 +274,8 @@ def assess(in_sample: dict[str, Any], out_of_sample: dict[str, Any]) -> tuple[st
     supported    the effect holds out of sample with enough independent days behind it
     weak         the out-of-sample direction agrees but the evidence is thin
     unsupported  nothing out of sample, or it points the other way
+
+    run() adds a fourth grade, invalid, when the signal query is found reading the future.
     """
     flags = []
     if not out_of_sample["trades"] or not in_sample["trades"]:
@@ -252,6 +314,16 @@ def run(
     out_of_sample = [t for t in trades if t.entry_date >= holdout_start]
     summary_in, summary_out = summarize(in_sample), summarize(out_of_sample)
     grade, flags = assess(summary_in, summary_out)
+    peeked, sampled = lookahead_dates(con, sql)
+    if peeked:
+        # Whatever the numbers say, they were earned with tomorrow's newspaper.
+        grade = "invalid"
+        flags.insert(
+            0,
+            f"look-ahead: on {len(peeked)} of {sampled} sampled dates the signal changes when "
+            f"later data is hidden (first: {peeked[0]}). The query reads data from after its "
+            "own signal date, so this result means nothing",
+        )
     if entry == "close":
         flags.append("same-day close entry: honest only if the signal is known before the close")
     extreme = sum(abs(t.ret) > EXTREME_RETURN for t in trades)

@@ -22,6 +22,7 @@ from gobrrr import book, db, hypotheses, market, sources, study
 
 MAX_ROWS = 200
 MAX_TEXT = 600
+MAX_CELL = 500
 
 
 class ToolError(Exception):
@@ -235,12 +236,16 @@ def sql(query: str, limit: int = 100) -> dict[str, Any]:
     """
     columns, rows = market.query(query)
     limit = _limit(limit)
+
+    def cell(value: Any) -> Any:
+        if isinstance(value, bool | int | float | type(None)):
+            return value
+        text = str(value)
+        return text if len(text) <= MAX_CELL else text[:MAX_CELL] + "..."
+
     return {
         "columns": columns,
-        "rows": [
-            [str(v) if not isinstance(v, int | float | str | bool | type(None)) else v for v in row]
-            for row in rows[:limit]
-        ],
+        "rows": [[cell(value) for value in row] for row in rows[:limit]],
         "truncated": len(rows) > limit,
         "row_count": len(rows),
     }
@@ -354,10 +359,13 @@ def run_study(
 ) -> dict[str, Any]:
     """Backtest a signal: returns after each occurrence, against SPY, in and out of sample.
 
-    Give a hypothesis_id to test its own trigger_sql (and record the study against it), or a
-    signal_sql and horizon for an exploratory look. The result includes a computed grade
-    (supported, weak, unsupported) and flags. Report that grade as it is. Every study on a
-    hypothesis is counted, and retries weaken the evidence.
+    Either give a hypothesis_id alone, to test that hypothesis exactly as defined and record
+    the study against it; or give signal_sql and horizon (and optionally entry) without an
+    id, for an exploratory look. To test a changed definition, revise the hypothesis first.
+
+    The result includes a computed grade (supported, weak, unsupported, or invalid when the
+    query is found reading data from after its own signal date) and flags. Report the grade
+    as it is. Every study on a hypothesis is counted, and retries weaken the evidence.
     """
     state = db.connect()
     duck = market.connect()
@@ -417,7 +425,8 @@ def place_bet(
 @_guard
 def close_bet(bet_id: int, reason: str) -> dict[str, Any]:
     """End a bet early: a pending bet is cancelled, an open one exits at the next close."""
-    return {"bet_id": bet_id, "outcome": book.request_close(db.connect(), bet_id, reason)}
+    outcome = book.request_close(db.connect(), bet_id, reason, author="agent")
+    return {"bet_id": bet_id, "outcome": outcome}
 
 
 @_guard
