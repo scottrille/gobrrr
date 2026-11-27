@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
-from gobrrr import ingest, market
+from gobrrr import catalog, db, ingest, market, sources
 from gobrrr.config import ALL_EXCHANGES, paths
 from gobrrr.eod import EodClient
 
@@ -106,6 +108,182 @@ def cmd_sql(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit(args: argparse.Namespace, records: list[dict[str, Any]], columns: list[str]) -> None:
+    """Print records as a table, or as JSON for programs (the agent reads JSON)."""
+    if args.json:
+        print(json.dumps(records, indent=1, default=str))
+    else:
+        _print_table(columns, [tuple(r.get(c) for c in columns) for r in records])
+
+
+def cmd_source_seed(args: argparse.Namespace) -> int:
+    con = db.connect()
+    before = con.execute("SELECT count(*) FROM sources").fetchone()[0]
+    for entry in catalog.CATALOG:
+        sources.add_source(con, origin="seed", **entry)
+    after = con.execute("SELECT count(*) FROM sources").fetchone()[0]
+    requests = 0
+    for request in catalog.NEEDS_HUMAN:
+        exists = con.execute(
+            "SELECT 1 FROM human_requests WHERE title = ?", (request["title"],)
+        ).fetchone()
+        if not exists:
+            con.execute(
+                "INSERT INTO human_requests (title, detail, created_at) VALUES (?, ?, ?)",
+                (request["title"], request["detail"], db.now()),
+            )
+            requests += 1
+    print(f"added {after - before} sources ({after} total) and {requests} requests for the owner")
+    return 0
+
+
+def cmd_source_list(args: argparse.Namespace) -> int:
+    con = db.connect()
+    records = db.rows(
+        con,
+        "SELECT s.*, (SELECT count(*) FROM events e WHERE e.source_id = s.id) AS events "
+        "FROM sources s ORDER BY s.id",
+    )
+    columns = ["slug", "kind", "status", "interval_minutes", "events", "last_ok_at", "last_error"]
+    _emit(args, records, columns)
+    return 0
+
+
+def cmd_source_add(args: argparse.Namespace) -> int:
+    try:
+        config = json.loads(args.config)
+        if not isinstance(config, dict):
+            raise ValueError("config must be a JSON object")
+        con = db.connect()
+        source_id = sources.add_source(
+            con,
+            slug=args.slug,
+            name=args.name,
+            kind=args.kind,
+            config=config,
+            interval_minutes=args.interval,
+            origin=args.origin,
+            rationale=args.rationale,
+        )
+    except (ValueError, sources.SourceError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"source {args.slug} is id {source_id}")
+    return 0
+
+
+def cmd_source_run(args: argparse.Namespace) -> int:
+    con = db.connect()
+    slugs = args.slugs
+    if args.all:
+        slugs = [
+            r["slug"] for r in db.rows(con, "SELECT slug FROM sources WHERE status = 'active'")
+        ]
+        if not slugs:
+            print("no active sources")
+            return 0
+    try:
+        results = sources.run_due(con, slugs=slugs or None)
+    except sources.SourceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    records = [vars(r) for r in results]
+    _emit(args, records, ["slug", "ok", "seen", "new", "error"])
+    if not args.json:
+        failed = sum(not r.ok for r in results)
+        print(f"{len(results)} run, {failed} failed, {sum(r.new for r in results)} new events")
+    return 0
+
+
+def cmd_source_status(args: argparse.Namespace) -> int:
+    try:
+        sources.set_status(db.connect(), args.slug, args.status)
+    except sources.SourceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"{args.slug} is now {args.status}")
+    return 0
+
+
+def _since(value: str) -> str:
+    """Accept an ISO time, or a span such as 90m, 6h or 3d meaning that long ago."""
+    units = {"m": "minutes", "h": "hours", "d": "days"}
+    if value[-1:] in units and value[:-1].isdigit():
+        return db.to_iso(datetime.now(UTC) - timedelta(**{units[value[-1]]: int(value[:-1])}))
+    moment = sources.parse_time(value, "iso")
+    if moment is None:
+        raise argparse.ArgumentTypeError(f"not a time or span: {value!r}")
+    return db.to_iso(moment)
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    where, params = ["1 = 1"], []
+    if args.source:
+        where.append("s.slug = ?")
+        params.append(args.source)
+    if args.since:
+        where.append("e.occurred_at >= ?")
+        params.append(args.since)
+    if args.symbol:
+        where.append("EXISTS (SELECT 1 FROM json_each(e.symbols) WHERE value = ?)")
+        params.append(args.symbol.upper())
+    if args.search:
+        where.append("(e.title LIKE ? OR e.body LIKE ?)")
+        params += [f"%{args.search}%"] * 2
+    records = db.rows(
+        db.connect(),
+        "SELECT e.id, s.slug AS source, e.occurred_at, e.fetched_at, e.title, e.body, e.url, "
+        f"e.symbols, e.data FROM events e JOIN sources s ON s.id = e.source_id "
+        f"WHERE {' AND '.join(where)} ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?",
+        *params,
+        args.limit,
+    )
+    if not args.json:
+        for record in records:
+            record["symbols"] = " ".join(record["symbols"])
+            record["title"] = record["title"][:90]
+    _emit(args, records, ["id", "occurred_at", "source", "symbols", "title"])
+    return 0
+
+
+def cmd_request_list(args: argparse.Namespace) -> int:
+    where = "" if args.all else "WHERE status = 'open'"
+    records = db.rows(db.connect(), f"SELECT * FROM human_requests {where} ORDER BY id")
+    if args.json:
+        print(json.dumps(records, indent=1))
+        return 0
+    for record in records:
+        print(f"#{record['id']} [{record['status']}] {record['title']}\n    {record['detail']}")
+    if not records:
+        print("no open requests")
+    return 0
+
+
+def cmd_request_add(args: argparse.Namespace) -> int:
+    cursor = db.connect().execute(
+        "INSERT INTO human_requests (title, detail, created_at) VALUES (?, ?, ?)",
+        (args.title, args.detail, db.now()),
+    )
+    print(f"request #{cursor.lastrowid} filed")
+    return 0
+
+
+def cmd_request_resolve(args: argparse.Namespace) -> int:
+    changed = (
+        db.connect()
+        .execute(
+            "UPDATE human_requests SET status = ?, resolution = ?, resolved_at = ? WHERE id = ?",
+            (args.status, args.note, db.now(), args.id),
+        )
+        .rowcount
+    )
+    if not changed:
+        print(f"error: no request #{args.id}", file=sys.stderr)
+        return 2
+    print(f"request #{args.id} marked {args.status}")
+    return 0
+
+
 def _print_table(columns: list[str], rows: list[tuple]) -> None:
     def fmt(value: object) -> str:
         if isinstance(value, float):
@@ -142,6 +320,59 @@ def main(argv: list[str] | None = None) -> int:
     sql.add_argument("query")
     sql.add_argument("--limit", type=int, default=50)
     sql.set_defaults(func=cmd_sql)
+
+    source = commands.add_parser("source", help="signal sources").add_subparsers(
+        dest="source_command", required=True
+    )
+    source.add_parser("seed", help="register the starting catalog").set_defaults(
+        func=cmd_source_seed
+    )
+    listing = source.add_parser("list", help="every source and its health")
+    listing.add_argument("--json", action="store_true")
+    listing.set_defaults(func=cmd_source_list)
+    add = source.add_parser("add", help="register a new source")
+    add.add_argument("--slug", required=True)
+    add.add_argument("--name", required=True)
+    add.add_argument("--kind", required=True, choices=sorted(sources.FETCHERS))
+    add.add_argument("--config", default="{}", help="JSON object; see gobrrr/sources.py")
+    add.add_argument("--interval", type=int, default=60, help="minutes between fetches")
+    add.add_argument("--rationale", default="", help="why this might predict anything")
+    add.add_argument("--origin", default="agent", choices=["agent", "human"])
+    add.set_defaults(func=cmd_source_add)
+    run = source.add_parser("run", help="fetch due sources, or the named ones now")
+    run.add_argument("slugs", nargs="*")
+    run.add_argument("--all", action="store_true", help="every active source, due or not")
+    run.add_argument("--json", action="store_true")
+    run.set_defaults(func=cmd_source_run)
+    status = source.add_parser("status", help="pause, resume or flag a source")
+    status.add_argument("slug")
+    status.add_argument("status", choices=sources.STATUSES)
+    status.set_defaults(func=cmd_source_status)
+
+    events = commands.add_parser("events", help="recorded signal events, newest first")
+    events.add_argument("--source", help="source slug")
+    events.add_argument("--symbol")
+    events.add_argument("--since", type=_since, help="ISO time, or a span like 6h or 3d")
+    events.add_argument("--search", help="text in the title or body")
+    events.add_argument("--limit", type=int, default=30)
+    events.add_argument("--json", action="store_true")
+    events.set_defaults(func=cmd_events)
+
+    request = commands.add_parser("request", help="things the owner is asked to do")
+    request = request.add_subparsers(dest="request_command", required=True)
+    request_list = request.add_parser("list")
+    request_list.add_argument("--all", action="store_true", help="include resolved")
+    request_list.add_argument("--json", action="store_true")
+    request_list.set_defaults(func=cmd_request_list)
+    request_add = request.add_parser("add")
+    request_add.add_argument("--title", required=True)
+    request_add.add_argument("--detail", default="")
+    request_add.set_defaults(func=cmd_request_add)
+    request_resolve = request.add_parser("resolve")
+    request_resolve.add_argument("id", type=int)
+    request_resolve.add_argument("--status", default="done", choices=["done", "declined"])
+    request_resolve.add_argument("--note", default="")
+    request_resolve.set_defaults(func=cmd_request_resolve)
 
     args = parser.parse_args(argv)
     return args.func(args)

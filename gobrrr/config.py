@@ -54,6 +54,11 @@ class Paths:
     def applied_splits(self) -> Path:
         return self.var / "applied_splits.parquet"
 
+    @property
+    def state(self) -> Path:
+        """SQLite: sources, events, and everything else the system records about itself."""
+        return self.var / "state.db"
+
 
 def paths() -> Paths:
     """Read on every call so tests can redirect it with environment variables."""

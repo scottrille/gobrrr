@@ -1,0 +1,560 @@
+"""Signal sources: a registry of fetchers and the runner that turns them into events.
+
+A source is a row: a kind (which fetcher) and a config (what to fetch). Adding a feed of an
+existing kind means adding a row, not code. Adding a kind means one function and one entry
+in FETCHERS.
+
+Everything fetched here is outside input. Text is stripped and capped before storage, and
+the HTTP layer refuses anything but public http(s) hosts so a source cannot be pointed at
+the local machine or network.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import ipaddress
+import json
+import re
+import socket
+import sqlite3
+import string
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+import feedparser
+import httpx
+
+from gobrrr import almanac, db
+from gobrrr.config import paths
+
+USER_AGENT = "gobrrr/0.1 (market research bot)"
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_TITLE = 500
+MAX_BODY = 4000
+MAX_EVENTS_PER_RUN = 500
+# After this many failed runs in a row a source is marked broken and stops being scheduled.
+BROKEN_AFTER = 5
+STATUSES = ("active", "paused", "needs_human", "broken")
+
+
+class SourceError(RuntimeError):
+    pass
+
+
+@dataclass
+class Event:
+    uid: str
+    occurred_at: datetime
+    title: str
+    body: str = ""
+    url: str = ""
+    symbols: list[str] = field(default_factory=list)
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+# ----------------------------------------------------------------------------- http
+
+
+def _is_public_host(host: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    addresses = {info[4][0] for info in infos}
+    return bool(addresses) and all(ipaddress.ip_address(a).is_global for a in addresses)
+
+
+class Http:
+    """A small HTTP client for sources: public hosts only, capped response size."""
+
+    def __init__(
+        self,
+        transport: httpx.BaseTransport | None = None,
+        host_check: Callable[[str], bool] = _is_public_host,
+    ) -> None:
+        self._host_check = host_check
+        self._client = httpx.Client(
+            transport=transport,
+            timeout=30.0,
+            follow_redirects=True,
+            max_redirects=5,
+            headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+            # Runs for every request, redirects included.
+            event_hooks={"request": [self._check]},
+        )
+
+    def _check(self, request: httpx.Request) -> None:
+        if request.url.scheme not in ("http", "https"):
+            raise SourceError(f"refusing non-http URL scheme {request.url.scheme!r}")
+        if not self._host_check(request.url.host):
+            raise SourceError(f"refusing non-public host {request.url.host!r}")
+
+    def get(self, url: str, headers: dict[str, str] | None = None) -> bytes:
+        if urlsplit(url).scheme not in ("http", "https"):
+            raise SourceError("source URLs must be http or https")
+        try:
+            with self._client.stream("GET", url, headers=headers) as response:
+                if response.status_code != 200:
+                    raise SourceError(f"HTTP {response.status_code} from {response.url.host}")
+                chunks, size = [], 0
+                for chunk in response.iter_bytes():
+                    size += len(chunk)
+                    if size > MAX_RESPONSE_BYTES:
+                        raise SourceError(f"response over {MAX_RESPONSE_BYTES} bytes")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except httpx.HTTPError as exc:
+            raise SourceError(f"{type(exc).__name__} fetching {urlsplit(url).netloc}") from None
+
+    def close(self) -> None:
+        self._client.close()
+
+
+# ------------------------------------------------------------------------- helpers
+
+_TAG = re.compile(r"<[^>]+>")
+_SPACE = re.compile(r"\s+")
+_CASHTAG = re.compile(r"(?<![A-Za-z0-9])\$([A-Z]{1,5})(?![A-Za-z0-9])")
+
+
+def clean(text: Any, limit: int) -> str:
+    """Plain text from possibly-HTML input: tags and entities removed, whitespace collapsed."""
+    if text is None:
+        return ""
+    text = html.unescape(_TAG.sub(" ", str(text)))
+    return _SPACE.sub(" ", text).strip()[:limit]
+
+
+def cashtags(*texts: str) -> list[str]:
+    return sorted({m for text in texts for m in _CASHTAG.findall(text)})
+
+
+def lookup(item: Any, path: str) -> Any:
+    """Follow a dotted path through dicts and lists; '' is the item itself."""
+    for part in filter(None, path.split(".")):
+        if isinstance(item, dict):
+            item = item.get(part)
+        elif isinstance(item, list) and part.lstrip("-").isdigit() and abs(int(part)) < len(item):
+            item = item[int(part)]
+        else:
+            return None
+    return item
+
+
+class _Fields(dict):
+    """format_map helper: '{a.b}' resolves a dotted path, and missing values become ''."""
+
+    def __init__(self, item: Any, extra: dict[str, Any]) -> None:
+        super().__init__()
+        self._item, self._extra = item, extra
+
+    def __missing__(self, key: str) -> Any:
+        value = self._extra[key] if key in self._extra else lookup(self._item, key)
+        return "" if value is None else value
+
+
+def render(template: str, item: Any, extra: dict[str, Any]) -> str:
+    """Fill '{dotted.path}' placeholders from an item."""
+    # Only plain paths: no indexing, conversions or format specs.
+    if re.search(r"\{[^}]*[\[\]!:]", template):
+        raise SourceError(f"unsupported template syntax in {template!r}")
+    try:
+        return _DottedFormatter().vformat(template, (), _Fields(item, extra))
+    except (KeyError, IndexError, ValueError) as exc:
+        raise SourceError(f"bad template {template!r}: {exc}") from None
+
+
+class _DottedFormatter(string.Formatter):
+    def get_field(self, field_name: str, args: Any, kwargs: Any) -> Any:
+        # Treat the whole field name, dots included, as one key.
+        return kwargs[field_name], field_name
+
+
+def parse_time(value: Any, fmt: str) -> datetime | None:
+    try:
+        if value is None or value == "":
+            return None
+        if fmt == "epoch_s":
+            return datetime.fromtimestamp(float(value), UTC)
+        if fmt == "epoch_ms":
+            return datetime.fromtimestamp(float(value) / 1000, UTC)
+        text = str(value).strip().replace("Z", "+00:00")
+        moment = datetime.fromisoformat(text)
+        return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+# ------------------------------------------------------------------------ fetchers
+# A fetcher takes (config, http, now) and returns events. It raises SourceError on failure.
+
+Fetcher = Callable[[dict[str, Any], Http, datetime], list[Event]]
+
+
+def _feed_entries(raw: bytes) -> list[Any]:
+    parsed = feedparser.parse(raw)
+    if parsed.bozo and not parsed.entries:
+        raise SourceError(f"not a readable feed: {type(parsed.bozo_exception).__name__}")
+    return list(parsed.entries)
+
+
+def _entry_time(entry: Any, now: datetime) -> datetime:
+    for key in ("published_parsed", "updated_parsed"):
+        stamp = entry.get(key)
+        if stamp:
+            moment = datetime(*stamp[:6], tzinfo=UTC)
+            # A feed claiming a future time cannot be believed: the item is public now.
+            return min(moment, now)
+    return now
+
+
+def fetch_rss(config: dict[str, Any], http: Http, now: datetime) -> list[Event]:
+    """RSS or Atom. config: {url}"""
+    events = []
+    for entry in _feed_entries(http.get(config["url"])):
+        title = clean(entry.get("title"), MAX_TITLE)
+        link = str(entry.get("link") or "")
+        body = clean(entry.get("summary"), MAX_BODY)
+        uid = str(entry.get("id") or link) or hashlib.sha256(title.encode()).hexdigest()
+        if not title and not body:
+            continue
+        events.append(
+            Event(
+                uid=uid,
+                occurred_at=_entry_time(entry, now),
+                title=title or body[:MAX_TITLE],
+                body=body,
+                url=link,
+                symbols=cashtags(title, body),
+            )
+        )
+    return events
+
+
+def fetch_json(config: dict[str, Any], http: Http, now: datetime) -> list[Event]:
+    """A JSON API returning a list of items.
+
+    config:
+        url          where to GET
+        items        dotted path to the list ('' if the response is the list)
+        uid, title   templates, e.g. "{id}" or "Kp index {Kp}"
+        body, link   optional templates
+        time         dotted path to the item's timestamp; omitted means "now"
+        time_format  iso (default) | epoch_s | epoch_ms
+        data         list of dotted paths to keep as structured fields
+        headers      optional request headers
+
+    Templates may also use {_today}, for sources that are a daily snapshot rather than a
+    stream: "uid": "{id}:{_today}" records one event per item per day.
+    """
+    try:
+        payload = json.loads(http.get(config["url"], config.get("headers")))
+    except ValueError:
+        raise SourceError("response was not JSON") from None
+    items = lookup(payload, config.get("items", ""))
+    if not isinstance(items, list):
+        raise SourceError(f"no list at items path {config.get('items', '')!r}")
+    extra = {"_today": now.date().isoformat()}
+    events = []
+    for item in items:
+        uid = render(config["uid"], item, extra)
+        title = clean(render(config["title"], item, extra), MAX_TITLE)
+        if not uid or not title:
+            continue
+        moment = now
+        if config.get("time"):
+            parsed = parse_time(lookup(item, config["time"]), config.get("time_format", "iso"))
+            if parsed is None:
+                continue
+            moment = min(parsed, now)
+        events.append(
+            Event(
+                uid=uid,
+                occurred_at=moment,
+                title=title,
+                body=clean(render(config["body"], item, extra), MAX_BODY)
+                if config.get("body")
+                else "",
+                url=render(config["link"], item, extra) if config.get("link") else "",
+                symbols=cashtags(title),
+                data={path: lookup(item, path) for path in config.get("data", [])},
+            )
+        )
+    return events
+
+
+_EDGAR_TITLE = re.compile(r"^(?P<form>.+?)\s+-\s+(?P<company>.+?)\s+\((?P<cik>\d{10})\)")
+_EDGAR_ITEM = re.compile(r"Item (\d+\.\d+)")
+_EDGAR_ACCESSION = re.compile(r"accession-number=([\d-]+)")
+SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
+SEC_TICKERS_MAX_AGE = 7 * 86400
+
+
+def sec_tickers(http: Http) -> dict[int, str]:
+    """CIK -> ticker, from the SEC's own mapping, cached on disk for a week."""
+    cache = paths().ref / "sec_tickers.json"
+    if not cache.exists() or time.time() - cache.stat().st_mtime > SEC_TICKERS_MAX_AGE:
+        raw = http.get(SEC_TICKERS_URL)
+        json.loads(raw)  # refuse to cache something unreadable
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(raw)
+    mapping: dict[int, str] = {}
+    for row in json.loads(cache.read_text()).values():
+        # The file is ordered by size, so the first ticker seen for a CIK is its main one.
+        mapping.setdefault(int(row["cik_str"]), str(row["ticker"]).upper())
+    return mapping
+
+
+def fetch_edgar(config: dict[str, Any], http: Http, now: datetime) -> list[Event]:
+    """SEC EDGAR's feed of the latest filings of one form type. config: {form}"""
+    form = config["form"]
+    url = (
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent"
+        f"&type={quote(form)}&company=&dateb=&owner=include&count=100&output=atom"
+    )
+    tickers = sec_tickers(http)
+    events = []
+    for entry in _feed_entries(http.get(url)):
+        title = clean(entry.get("title"), MAX_TITLE)
+        match = _EDGAR_TITLE.match(title)
+        # Each filing is listed once per party (filer, reporting owner, issuer...). The
+        # accession number plus the CIK keeps them distinct.
+        accession = _EDGAR_ACCESSION.search(str(entry.get("id") or ""))
+        if not match or not accession:
+            continue
+        # EDGAR matches form types by prefix: asking for "4" also returns 424B2 prospectuses.
+        if match["form"].upper() not in (form.upper(), form.upper() + "/A"):
+            continue
+        cik = int(match["cik"])
+        summary = clean(entry.get("summary"), MAX_BODY)
+        ticker = tickers.get(cik)
+        events.append(
+            Event(
+                uid=f"{accession[1]}:{cik}",
+                occurred_at=_entry_time(entry, now),
+                title=title,
+                body=summary,
+                url=str(entry.get("link") or ""),
+                symbols=[ticker] if ticker else [],
+                data={
+                    "form": match["form"],
+                    "company": match["company"],
+                    "cik": cik,
+                    "accession": accession[1],
+                    "items": _EDGAR_ITEM.findall(summary),
+                },
+            )
+        )
+    return events
+
+
+def fetch_almanac(config: dict[str, Any], http: Http, now: datetime) -> list[Event]:
+    """One event a day carrying calendar facts (weekday, options expiry, moon phase...)."""
+    today = now.date()
+    facts = almanac.facts(today)
+    return [
+        Event(
+            uid=today.isoformat(),
+            occurred_at=datetime(today.year, today.month, today.day, tzinfo=UTC),
+            title=f"{facts['weekday']} {today.isoformat()}, moon {facts['moon_phase']}",
+            data=facts,
+        )
+    ]
+
+
+FETCHERS: dict[str, Fetcher] = {
+    "rss": fetch_rss,
+    "json": fetch_json,
+    "edgar": fetch_edgar,
+    "almanac": fetch_almanac,
+}
+REQUIRED_CONFIG: dict[str, tuple[str, ...]] = {
+    "rss": ("url",),
+    "json": ("url", "uid", "title"),
+    "edgar": ("form",),
+    "almanac": (),
+}
+
+
+# ------------------------------------------------------------------------ registry
+
+_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{1,62}")
+
+
+def validate(kind: str, config: dict[str, Any]) -> None:
+    if kind not in FETCHERS:
+        raise SourceError(f"unknown source kind {kind!r}; known: {', '.join(FETCHERS)}")
+    missing = [key for key in REQUIRED_CONFIG[kind] if not config.get(key)]
+    if missing:
+        raise SourceError(f"{kind} source needs config: {', '.join(missing)}")
+    url = config.get("url")
+    if url is not None and urlsplit(str(url)).scheme not in ("http", "https"):
+        raise SourceError("source URLs must be http or https")
+    if kind == "edgar" and not re.fullmatch(r"[A-Za-z0-9/ -]{1,20}", str(config["form"])):
+        raise SourceError("edgar form must be a form type such as 8-K")
+
+
+def add_source(
+    con: sqlite3.Connection,
+    slug: str,
+    name: str,
+    kind: str,
+    config: dict[str, Any] | None = None,
+    interval_minutes: int = 60,
+    origin: str = "agent",
+    rationale: str = "",
+    status: str = "active",
+) -> int:
+    """Register a source. Returns its id; an existing slug is left untouched."""
+    config = config or {}
+    if not _SLUG.fullmatch(slug):
+        raise SourceError("slug must be 2-63 characters of a-z, 0-9, '-' or '_'")
+    if status not in STATUSES:
+        raise SourceError(f"status must be one of {', '.join(STATUSES)}")
+    if interval_minutes < 1:
+        raise SourceError("interval_minutes must be at least 1")
+    validate(kind, config)
+    existing = con.execute("SELECT id FROM sources WHERE slug = ?", (slug,)).fetchone()
+    if existing:
+        return existing["id"]
+    cursor = con.execute(
+        "INSERT INTO sources (slug, name, kind, config, status, interval_minutes, origin, "
+        "rationale, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            slug,
+            name,
+            kind,
+            json.dumps(config),
+            status,
+            interval_minutes,
+            origin,
+            rationale,
+            db.now(),
+        ),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def set_status(con: sqlite3.Connection, slug: str, status: str) -> None:
+    if status not in STATUSES:
+        raise SourceError(f"status must be one of {', '.join(STATUSES)}")
+    # Reviving a source also forgives its failure streak.
+    changed = con.execute(
+        "UPDATE sources SET status = ?, consecutive_failures = 0 WHERE slug = ?", (status, slug)
+    ).rowcount
+    if not changed:
+        raise SourceError(f"no source {slug!r}")
+
+
+# -------------------------------------------------------------------------- runner
+
+
+@dataclass
+class RunResult:
+    slug: str
+    ok: bool
+    seen: int = 0
+    new: int = 0
+    error: str = ""
+
+
+def store_events(con: sqlite3.Connection, source_id: int, events: list[Event]) -> int:
+    """Insert events not seen before. Returns how many were new."""
+    fetched_at = db.now()
+    new = 0
+    for event in events[:MAX_EVENTS_PER_RUN]:
+        new += con.execute(
+            "INSERT OR IGNORE INTO events (source_id, uid, occurred_at, fetched_at, title, "
+            "body, url, symbols, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                source_id,
+                event.uid[:500],
+                db.to_iso(event.occurred_at),
+                fetched_at,
+                event.title[:MAX_TITLE],
+                event.body[:MAX_BODY],
+                event.url[:2000],
+                json.dumps(event.symbols),
+                json.dumps(event.data, default=str),
+            ),
+        ).rowcount
+    return new
+
+
+def run_source(
+    con: sqlite3.Connection, source: dict[str, Any], http: Http, now: datetime | None = None
+) -> RunResult:
+    """Fetch one source and record the outcome. Never raises for a source's own failure."""
+    now = now or datetime.now(UTC)
+    started = db.to_iso(now)
+    result = RunResult(slug=source["slug"], ok=False)
+    try:
+        validate(source["kind"], source["config"])
+        events = FETCHERS[source["kind"]](source["config"], http, now)
+        result.seen = len(events)
+        result.new = store_events(con, source["id"], events)
+        result.ok = True
+    except SourceError as exc:
+        result.error = str(exc)
+    except Exception as exc:  # noqa: BLE001 - one bad feed must not stop the rest
+        result.error = f"{type(exc).__name__}: {exc}"[:500]
+
+    con.execute(
+        "INSERT INTO source_runs (source_id, started_at, ok, seen, new_events, error) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (source["id"], started, int(result.ok), result.seen, result.new, result.error or None),
+    )
+    if result.ok:
+        con.execute(
+            "UPDATE sources SET last_run_at = ?, last_ok_at = ?, last_error = NULL, "
+            "consecutive_failures = 0 WHERE id = ?",
+            (started, started, source["id"]),
+        )
+    else:
+        con.execute(
+            "UPDATE sources SET last_run_at = ?, last_error = ?, "
+            "consecutive_failures = consecutive_failures + 1, "
+            "status = CASE WHEN consecutive_failures + 1 >= ? THEN 'broken' ELSE status END "
+            "WHERE id = ?",
+            (started, result.error, BROKEN_AFTER, source["id"]),
+        )
+    return result
+
+
+def due_sources(con: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
+    due = []
+    for source in db.rows(con, "SELECT * FROM sources WHERE status = 'active' ORDER BY id"):
+        last = parse_time(source["last_run_at"], "iso")
+        if last is None or now - last >= timedelta(minutes=source["interval_minutes"]):
+            due.append(source)
+    return due
+
+
+def run_due(
+    con: sqlite3.Connection,
+    http: Http | None = None,
+    now: datetime | None = None,
+    slugs: list[str] | None = None,
+) -> list[RunResult]:
+    """Run every active source that is due, or the named sources regardless of schedule."""
+    now = now or datetime.now(UTC)
+    own_http = http is None
+    http = http or Http()
+    try:
+        if slugs:
+            marks = ", ".join("?" for _ in slugs)
+            chosen = db.rows(con, f"SELECT * FROM sources WHERE slug IN ({marks})", *slugs)
+            unknown = set(slugs) - {s["slug"] for s in chosen}
+            if unknown:
+                raise SourceError(f"no source {', '.join(sorted(unknown))}")
+        else:
+            chosen = due_sources(con, now)
+        return [run_source(con, source, http, now) for source in chosen]
+    finally:
+        if own_http:
+            http.close()

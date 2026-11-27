@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help setup check lint format format-check typecheck test backfill update build status
+.PHONY: help setup check lint format format-check typecheck test backfill update build status sources
 
 help: ## List targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -35,3 +35,6 @@ build: ## Rebuild adjusted prices, calendar and universe from downloaded quotes
 
 status: ## Show what market data is on disk
 	uv run brrr data status
+
+sources: ## Fetch every signal source that is due
+	uv run brrr source run
