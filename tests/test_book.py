@@ -170,6 +170,26 @@ def test_short_bets_and_excess_over_the_benchmark(var):
     assert bet(state, short_id)["pnl"] == pytest.approx(-2_000)
 
 
+def test_a_half_day_close_is_set_at_one_oclock(var):
+    # Friday 2026-11-27 is the day after Thanksgiving: the close is fixed at 13:00.
+    days = [date(2026, 11, 24), date(2026, 11, 25), date(2026, 11, 27), date(2026, 11, 30)]
+    rows = [("AMEX", "SPY", d, 100.0, 100.0) for d in days]
+    rows += [("NYSE", "AAA", d, 10.0 + i, 10.5 + i) for i, d in enumerate(days)]
+    write_prices(var, rows)
+    state, duck = db.connect(), market.connect()
+    hid = active_hypothesis(state)
+    half_day = days[2]
+    before = book.place(state, duck, hid, "AAA", "long", "x", entry="close", now=ny(half_day, 12))
+    after = book.place(
+        state, duck, hid, "AAA", "short", "x", entry="close", now=ny(half_day, 15, 30)
+    )
+    book.settle(state, duck)
+    assert bet(state, before)["entry_date"] == half_day.isoformat()
+    # Placed at 15:30, after the half-day close was already printed: it must wait.
+    assert bet(state, after)["entry_date"] == days[3].isoformat()
+    assert book.close_time(days[1]).astimezone(market.NEW_YORK).hour == 16
+
+
 # -------------------------------------------------------------------- early close
 
 
@@ -199,7 +219,7 @@ def test_closing_an_open_bet_exits_at_the_next_close(desk, var):
     row = bet(state, bet_id)
     # Asked during session 7: out at that session's close, not held the full ten.
     assert row["exit_date"] == days[6].isoformat()
-    assert "thesis broke" in row["note"]
+    assert "thesis broke (by human)" in row["note"]
     with pytest.raises(book.BookError):
         book.request_close(state, 999, "x")
 

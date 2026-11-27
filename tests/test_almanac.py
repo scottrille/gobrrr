@@ -37,3 +37,20 @@ def test_month_boundaries():
 def test_friday_13th():
     assert almanac.facts(date(2026, 11, 13))["is_friday_13th"]
     assert not almanac.facts(date(2026, 11, 14))["is_friday_13th"]
+
+
+@pytest.mark.parametrize(
+    ("day", "early"),
+    [
+        (date(2026, 11, 27), True),  # day after Thanksgiving
+        (date(2025, 11, 28), True),
+        (date(2026, 11, 26), False),  # Thanksgiving itself (closed, not short)
+        (date(2026, 11, 20), False),  # an ordinary Friday in November
+        (date(2026, 12, 24), True),
+        (date(2026, 7, 3), True),
+        (date(2027, 7, 3), False),  # a Saturday
+        (date(2026, 12, 23), False),
+    ],
+)
+def test_early_close_days(day, early):
+    assert almanac.is_early_close(day) is early

@@ -25,7 +25,12 @@ Built so far:
   gets a forward record to set beside its backtest. A hypothesis with a signal query places
   its own bets when the query fires.
 
-Still to come: the agent and the web UI.
+- **The agent.** A headless `claude -p` run per research cycle or chat message, using your
+  Claude subscription. It works only through a fixed set of typed tools (sources, events,
+  SQL, hypotheses, studies, bets, requests to you, a journal) plus web search and fetch. It
+  has no shell and no file access. Its instructions are in `agent/PLAYBOOK.md`.
+
+Still to come: the scheduler that runs all of this unattended, and the web UI.
 
 ## Setup
 
@@ -70,6 +75,15 @@ uv run brrr hypothesis status 1 active --reason "worth a forward test"
 uv run brrr bet place --hypothesis 1 --symbol SPY --side short --reason "full moon tonight"
 uv run brrr book settle --triggers    # place trigger bets, then fill and close what is due
 uv run brrr book summary
+```
+
+The agent:
+
+```
+uv run brrr agent cycle                  # one research cycle, now
+uv run brrr agent chat "What have you found about insider buying?"
+uv run brrr agent journal                # what it wrote about its runs
+uv run brrr config agent.model opus      # default is the claude CLI's own default
 ```
 
 A signal query returns `date`, `symbol` and optionally `side`. It can read `prices`,

@@ -26,13 +26,14 @@ from typing import Any
 
 import duckdb
 
-from gobrrr import db, hypotheses, market, study
+from gobrrr import almanac, db, hypotheses, market, study
 from gobrrr.config import BENCHMARK
 
 DEFAULT_NOTIONAL = 10_000.0
 MAX_NOTIONAL = 1_000_000.0
 ORIGINS = ("agent", "human", "trigger")
 MARKET_CLOSE = time(16, 0)
+EARLY_CLOSE = time(13, 0)
 # Sessions to wait for a missing price before giving up on it.
 STALE_SESSIONS = 5
 
@@ -46,9 +47,9 @@ def open_time(day: date) -> datetime:
 
 
 def close_time(day: date) -> datetime:
-    # Early closes (the day after Thanksgiving, Christmas Eve) are treated as 16:00. That
-    # only ever delays a fill to the next session; it cannot fill at a price already known.
-    return datetime.combine(day, MARKET_CLOSE, market.NEW_YORK).astimezone(UTC)
+    """When the day's closing price is set: 16:00 New York, or 13:00 on a half day."""
+    at = EARLY_CLOSE if almanac.is_early_close(day) else MARKET_CLOSE
+    return datetime.combine(day, at, market.NEW_YORK).astimezone(UTC)
 
 
 def _moment(text: str) -> datetime:
@@ -99,6 +100,14 @@ def place(
         raise BookError(f"notional must be above 0 and at most {MAX_NOTIONAL:,.0f}")
     if not reason.strip():
         raise BookError("a bet needs a reason")
+    event_ids = sorted(set(event_ids or []))
+    if event_ids:
+        marks = ", ".join("?" for _ in event_ids)
+        found = state.execute(
+            f"SELECT count(*) FROM events WHERE id IN ({marks})", event_ids
+        ).fetchone()[0]
+        if found != len(event_ids):
+            raise BookError("event_ids must be ids of recorded events")
     if not duck.execute("SELECT 1 FROM universe WHERE symbol = ?", [symbol]).fetchone():
         raise BookError(f"{symbol} is not in the tradeable universe")
     if (
@@ -123,7 +132,7 @@ def place(
                 entry,
                 origin,
                 reason.strip(),
-                json.dumps(event_ids or []),
+                json.dumps(event_ids),
                 signal_date.isoformat() if signal_date else None,
                 db.to_iso(now or datetime.now(UTC)),
             ),
@@ -134,11 +143,16 @@ def place(
 
 
 def request_close(
-    state: sqlite3.Connection, bet_id: int, reason: str, now: datetime | None = None
+    state: sqlite3.Connection,
+    bet_id: int,
+    reason: str,
+    now: datetime | None = None,
+    author: str = "human",
 ) -> str:
     """Ask for a bet to end early. Returns what happened: 'cancelled' or 'closing'.
 
-    A pending bet is cancelled. An open one exits at the next close.
+    A pending bet is cancelled. An open one exits at the next close. The agent may end its
+    own bets and trigger bets, not ones the owner placed.
     """
     rows = db.rows(state, "SELECT * FROM bets WHERE id = ?", bet_id)
     if not rows:
@@ -146,6 +160,9 @@ def request_close(
     if not reason.strip():
         raise BookError("closing a bet needs a reason")
     bet = rows[0]
+    if author == "agent" and bet["origin"] == "human":
+        raise BookError(f"bet #{bet_id} was placed by the owner; only the owner can end it")
+    reason = f"{reason.strip()} (by {author})"
     if bet["status"] == "pending":
         state.execute(
             "UPDATE bets SET status = 'cancelled', note = ? WHERE id = ?",

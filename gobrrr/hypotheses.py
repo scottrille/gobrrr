@@ -93,7 +93,11 @@ def listing(con: sqlite3.Connection, status: str | None = None) -> list[dict[str
         con,
         "SELECT h.*, "
         "(SELECT count(*) FROM studies s WHERE s.hypothesis_id = h.id) AS studies, "
-        "(SELECT grade FROM studies s WHERE s.hypothesis_id = h.id ORDER BY s.id DESC LIMIT 1) "
+        # Only a study of the current definition counts: revising a hypothesis must not
+        # leave an earlier definition's grade showing beside it.
+        "(SELECT grade FROM studies s WHERE s.hypothesis_id = h.id "
+        "AND s.signal_sql = h.trigger_sql AND s.horizon = h.horizon AND s.entry = h.entry "
+        "ORDER BY s.id DESC LIMIT 1) "
         f"AS latest_grade FROM hypotheses h {where} ORDER BY h.id",
         *params,
     )
@@ -162,10 +166,23 @@ def run_study(
     The holdout boundary of a hypothesis is fixed the first time it is studied.
     """
     record = get(con, hypothesis_id) if hypothesis_id is not None else None
-    sql = sql or (record["trigger_sql"] if record else None)
-    if horizon is None and record:
-        horizon = record["horizon"]
-    entry = entry or (str(record["entry"]) if record else "next_open")
+    if record:
+        # A study recorded against a hypothesis tests that hypothesis, exactly as defined.
+        # Otherwise a good grade for some other query could be filed under its name.
+        given = {"signal query": sql, "horizon": horizon, "entry": entry}
+        own = {
+            "signal query": record["trigger_sql"],
+            "horizon": record["horizon"],
+            "entry": record["entry"],
+        }
+        different = [k for k, v in given.items() if v is not None and v != own[k]]
+        if different:
+            raise HypothesisError(
+                f"a study on hypothesis #{hypothesis_id} uses its own {' and '.join(different)}. "
+                "Revise the hypothesis first, or run an exploratory study without its id"
+            )
+        sql, horizon, entry = record["trigger_sql"], record["horizon"], str(record["entry"])
+    entry = entry or "next_open"
     if not sql:
         raise HypothesisError("nothing to study: give a signal query, or set the trigger_sql")
     if horizon is None:

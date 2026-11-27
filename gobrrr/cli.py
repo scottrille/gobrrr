@@ -10,7 +10,7 @@ from typing import Any
 
 import duckdb
 
-from gobrrr import book, catalog, db, hypotheses, ingest, market, sources, study
+from gobrrr import agent, book, catalog, db, hypotheses, ingest, market, sources, study
 from gobrrr.config import ALL_EXCHANGES, paths
 from gobrrr.eod import EodClient
 
@@ -566,6 +566,78 @@ def cmd_book_summary(args: argparse.Namespace) -> int:
     return _with_market(action)
 
 
+def _report_run(run: dict[str, Any]) -> int:
+    cost = "" if run["cost_usd"] is None else f", ${run['cost_usd']:.2f}"
+    print(
+        f"run #{run['id']} {run['status']}: {run['tool_calls']} tool calls, "
+        f"{run['turns'] or 0} turns{cost}"
+    )
+    if run["output"]:
+        print(run["output"])
+    if run["error"]:
+        print(f"error: {run['error']}", file=sys.stderr)
+    return 0 if run["status"] == "ok" else 1
+
+
+def cmd_agent_cycle(args: argparse.Namespace) -> int:
+    try:
+        return _report_run(agent.cycle())
+    except agent.AgentError as exc:
+        return _fail(exc)
+
+
+def cmd_agent_chat(args: argparse.Namespace) -> int:
+    try:
+        return _report_run(agent.chat(args.text))
+    except agent.AgentError as exc:
+        return _fail(exc)
+
+
+def cmd_agent_runs(args: argparse.Namespace) -> int:
+    records = db.rows(db.connect(), "SELECT * FROM agent_runs ORDER BY id DESC LIMIT ?", args.limit)
+    if not args.json:
+        for record in records:
+            record["output"] = record["output"].replace("\n", " ")[:70]
+    columns = ["id", "kind", "status", "started_at", "turns", "tool_calls", "cost_usd", "output"]
+    _emit(args, records, columns)
+    return 0
+
+
+def cmd_agent_journal(args: argparse.Namespace) -> int:
+    records = db.rows(db.connect(), "SELECT * FROM journal ORDER BY id DESC LIMIT ?", args.limit)
+    if args.json:
+        print(json.dumps(records, indent=1))
+        return 0
+    for record in records:
+        print(f"{record['at']} (run {record['run_id']})\n{record['text']}\n")
+    return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    state = db.connect()
+    if args.key is None:
+        for key in agent.SETTINGS:
+            print(f"{key} = {json.dumps(agent.setting(state, key))}")
+        return 0
+    if args.key not in agent.SETTINGS:
+        return _fail(ValueError(f"unknown setting; known: {', '.join(agent.SETTINGS)}"))
+    if args.value is None:
+        print(json.dumps(agent.setting(state, args.key)))
+        return 0
+    default = agent.SETTINGS[args.key]
+    try:
+        value: Any = type(default)(args.value) if not isinstance(default, bool) else None
+        if isinstance(default, bool):
+            if args.value.lower() not in ("true", "false"):
+                raise ValueError("expected true or false")
+            value = args.value.lower() == "true"
+    except ValueError as exc:
+        return _fail(exc)
+    db.set_setting(state, args.key, value)
+    print(f"{args.key} = {json.dumps(value)}")
+    return 0
+
+
 def _print_table(columns: list[str], rows: list[tuple]) -> None:
     def fmt(value: object) -> str:
         if isinstance(value, float):
@@ -739,6 +811,28 @@ def main(argv: list[str] | None = None) -> int:
     book_summary = book_cmd.add_parser("summary", help="totals and each hypothesis's record")
     book_summary.add_argument("--json", action="store_true")
     book_summary.set_defaults(func=cmd_book_summary)
+
+    agent_cmd = commands.add_parser("agent", help="the LLM agent")
+    agent_cmd = agent_cmd.add_subparsers(dest="agent_command", required=True)
+    agent_cmd.add_parser("cycle", help="run one research cycle now").set_defaults(
+        func=cmd_agent_cycle
+    )
+    agent_chat = agent_cmd.add_parser("chat", help="send the agent a message")
+    agent_chat.add_argument("text")
+    agent_chat.set_defaults(func=cmd_agent_chat)
+    agent_runs = agent_cmd.add_parser("runs", help="recent agent runs")
+    agent_runs.add_argument("--limit", type=int, default=20)
+    agent_runs.add_argument("--json", action="store_true")
+    agent_runs.set_defaults(func=cmd_agent_runs)
+    agent_journal = agent_cmd.add_parser("journal", help="what the agent wrote about its runs")
+    agent_journal.add_argument("--limit", type=int, default=5)
+    agent_journal.add_argument("--json", action="store_true")
+    agent_journal.set_defaults(func=cmd_agent_journal)
+
+    config_cmd = commands.add_parser("config", help="show or change settings")
+    config_cmd.add_argument("key", nargs="?")
+    config_cmd.add_argument("value", nargs="?")
+    config_cmd.set_defaults(func=cmd_config)
 
     args = parser.parse_args(argv)
     return args.func(args)
