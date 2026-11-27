@@ -6,15 +6,7 @@ import httpx
 import pytest
 
 from gobrrr import ingest, market
-from gobrrr.config import paths
 from gobrrr.eod import EodClient
-
-
-@pytest.fixture
-def var(tmp_path, monkeypatch):
-    monkeypatch.setenv("GOBRRR_VAR", str(tmp_path / "var"))
-    monkeypatch.setenv("GOBRRR_SEED", str(tmp_path / "seed"))
-    return paths()
 
 
 def quote(symbol, day, close, volume=1_000_000.0, open_=None):

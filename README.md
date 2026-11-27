@@ -6,16 +6,17 @@ and `CLAUDE.md` for the rules this repo is built under.
 
 ## Status
 
-Built so far: the market data layer.
+Built so far:
 
-- `brrr data backfill` downloads about 10 years of daily quotes for NYSE, NASDAQ, AMEX and
-  the INDEX exchange from EODData, one call per exchange per day. It is resumable.
-- The build repairs split adjustment, derives the trading calendar from SPY, and selects a
-  tradeable universe: US listings at $5 or more with a 20 day average dollar volume of
-  $25M or more.
-- `brrr sql` runs read-only DuckDB queries over the result.
+- **Market data.** `brrr data backfill` downloads about 10 years of daily quotes for NYSE,
+  NASDAQ, AMEX and the INDEX exchange from EODData. The build repairs split adjustment,
+  derives the trading calendar from SPY, and selects a tradeable universe: US listings at $5
+  or more with a 20 day average dollar volume of $25M or more.
+- **Signal sources.** A registry of sources (RSS and Atom feeds, JSON APIs, SEC EDGAR filings,
+  a calendar almanac) fetched on a schedule into an event store. `brrr source seed` registers
+  22 working sources, and files requests for the ones that need a key from you.
 
-Still to come: signal sources, hypotheses, the simulated book, the agent, and the web UI.
+Still to come: hypotheses and backtests, the simulated book, the agent, and the web UI.
 
 ## Setup
 
@@ -32,6 +33,15 @@ Then, for example:
 
 ```
 uv run brrr sql "SELECT symbol, name, dollar_volume FROM universe ORDER BY rank LIMIT 10"
+```
+
+Signals:
+
+```
+uv run brrr source seed          # register the starting catalog
+make sources                     # fetch every source that is due
+uv run brrr events --since 6h    # what came in
+uv run brrr request list         # what the system needs from you
 ```
 
 `make help` lists every target. `make check` is what CI runs.

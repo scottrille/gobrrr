@@ -1,0 +1,139 @@
+"""The state database: SQLite in WAL mode, so the server, the scheduler and the agent's CLI
+calls can all use it at once.
+
+Schema changes are appended to MIGRATIONS and never edited in place; `user_version` records
+how many have been applied.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from typing import Any
+
+from gobrrr.config import paths
+
+MIGRATIONS = [
+    """
+    CREATE TABLE sources (
+        id INTEGER PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        config TEXT NOT NULL DEFAULT '{}',
+        -- active | paused | needs_human | broken
+        status TEXT NOT NULL DEFAULT 'active',
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        -- seed | agent | human
+        origin TEXT NOT NULL DEFAULT 'seed',
+        rationale TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        last_run_at TEXT,
+        last_ok_at TEXT,
+        last_error TEXT,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY,
+        source_id INTEGER NOT NULL REFERENCES sources(id),
+        uid TEXT NOT NULL,
+        -- When the thing became public, UTC. A bet may only fill after this.
+        occurred_at TEXT NOT NULL,
+        -- When this system first saw it, UTC.
+        fetched_at TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL DEFAULT '',
+        symbols TEXT NOT NULL DEFAULT '[]',
+        data TEXT NOT NULL DEFAULT '{}',
+        UNIQUE (source_id, uid)
+    );
+    CREATE INDEX events_occurred ON events (occurred_at);
+    CREATE INDEX events_source ON events (source_id, occurred_at);
+
+    CREATE TABLE source_runs (
+        id INTEGER PRIMARY KEY,
+        source_id INTEGER NOT NULL REFERENCES sources(id),
+        started_at TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        seen INTEGER NOT NULL DEFAULT 0,
+        new_events INTEGER NOT NULL DEFAULT 0,
+        error TEXT
+    );
+    CREATE INDEX source_runs_source ON source_runs (source_id, started_at);
+
+    -- Things the agent needs a person to do: an API key, a login, a paid feed.
+    CREATE TABLE human_requests (
+        id INTEGER PRIMARY KEY,
+        title TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        source_id INTEGER REFERENCES sources(id),
+        -- open | done | declined
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        resolution TEXT NOT NULL DEFAULT ''
+    );
+    """,
+]
+
+
+def now() -> str:
+    return to_iso(datetime.now(UTC))
+
+
+def to_iso(moment: datetime) -> str:
+    """UTC, second precision, sortable as text."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def connect() -> sqlite3.Connection:
+    path = paths().state
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path, timeout=30, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode = WAL")
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA busy_timeout = 30000")
+    migrate(con)
+    return con
+
+
+def migrate(con: sqlite3.Connection) -> None:
+    version = con.execute("PRAGMA user_version").fetchone()[0]
+    for index in range(version, len(MIGRATIONS)):
+        # executescript commits first, so take the write lock and re-check inside it: two
+        # processes starting together must not both apply the same migration.
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if con.execute("PRAGMA user_version").fetchone()[0] == index:
+                for statement in _statements(MIGRATIONS[index]):
+                    con.execute(statement)
+                con.execute(f"PRAGMA user_version = {index + 1}")
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+
+
+def _statements(script: str) -> list[str]:
+    lines = [line for line in script.splitlines() if not line.strip().startswith("--")]
+    return [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
+
+
+def rows(con: sqlite3.Connection, sql: str, *params: Any) -> list[dict[str, Any]]:
+    """Run a query and return plain dicts, with JSON columns decoded."""
+    return [decode(row) for row in con.execute(sql, params).fetchall()]
+
+
+JSON_COLUMNS = {"config", "symbols", "data"}
+
+
+def decode(row: sqlite3.Row) -> dict[str, Any]:
+    out = dict(row)
+    for key in JSON_COLUMNS & out.keys():
+        if isinstance(out[key], str):
+            out[key] = json.loads(out[key])
+    return out
