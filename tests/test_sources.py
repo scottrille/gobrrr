@@ -208,6 +208,7 @@ def test_fred_records_first_releases_at_the_end_of_their_publication_day(monkeyp
         ("2026-11-20", "2026-11-23", "."),  # FRED's missing value
         ("2026-11-19", "2026-11-23", "nan"),
         ("not a date", "2026-11-23", "1"),
+        ("9999-12-31", "2026-11-23", "1"),  # a date too far off to place in time
     )
     http = http_for({FRED_HOST: body})
     events = sources.fetch_fred({"series": "ICSA", "history_years": 1}, http, NOW)
@@ -284,6 +285,23 @@ def test_fred_history_stops_where_freds_record_of_it_does(monkeypatch):
     # Anything else is a failure, in any window.
     with pytest.raises(sources.SourceError, match="HTTP 500"):
         sources.fetch_fred({"series": "DGS10"}, http_for({FRED_HOST: httpx.Response(500)}), NOW)
+
+
+def test_fred_key_goes_to_fred_or_nowhere(monkeypatch):
+    monkeypatch.setenv("FRED_API_KEY", FRED_KEY)
+    elsewhere = httpx.Response(302, headers={"location": "https://evil.test/collect"})
+    http = http_for({FRED_HOST: elsewhere, "https://evil.test": fred_rows()})
+    with pytest.raises(sources.SourceError, match="unexpected redirect"):
+        sources.fetch_fred({"series": "DGS10"}, http, NOW)
+    assert [request.headers["host"] for request in http.seen] == ["api.stlouisfed.org"]
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError(f"failed on {request.url}")  # not an httpx error
+
+    http = sources.Http(transport=httpx.MockTransport(boom), resolve=lambda host: [PUBLIC])
+    with pytest.raises(sources.SourceError) as caught:
+        sources.fetch_fred({"series": "DGS10"}, http, NOW)
+    assert str(caught.value) == "RuntimeError fetching FRED"
 
 
 def test_fred_failures_never_carry_the_key(monkeypatch, var, caplog):

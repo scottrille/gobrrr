@@ -139,12 +139,16 @@ class Http:
         if peer and not _is_public(str(peer[0])):
             raise SourceError(f"refusing non-public host {name!r}")
 
-    def get(self, url: str, headers: dict[str, str] | None = None) -> bytes:
+    def get(self, url: str, headers: dict[str, str] | None = None, redirects: bool = True) -> bytes:
+        """Fetch a URL. `redirects=False` is for a request that carries a key: it goes to
+        the host it was written for or fails."""
         for _ in range(self.MAX_REDIRECTS + 1):
             candidates, host_header, name = self._pinned(url)
             outcome = self._get_one(candidates, host_header, name, headers)
             if isinstance(outcome, bytes):
                 return outcome
+            if not redirects:
+                raise SourceError(f"unexpected redirect from {name}")
             # A redirect. Headers given for one host are not passed on to another.
             url = urljoin(url, outcome)
             if urlsplit(url).hostname != name:
@@ -514,9 +518,7 @@ def fetch_fred(config: dict[str, Any], http: Http, now: datetime) -> list[Event]
         )
         FRED_LIMITER.wait()
         try:
-            payload = json.loads(http.get(f"{FRED_URL}?{query}"))
-        except ValueError:
-            raise SourceError("response was not JSON") from None
+            raw = http.get(f"{FRED_URL}?{query}", redirects=False)
         except StatusError as exc:
             if exc.status != 400:
                 raise
@@ -527,6 +529,14 @@ def fetch_fred(config: dict[str, Any], http: Http, now: datetime) -> list[Event]
             # FRED answers 400 for a window older than its record of the series (licensed
             # series keep three years). The history simply ends here.
             break
+        except SourceError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the URL holds the key; keep only the type
+            raise SourceError(f"{type(exc).__name__} fetching FRED") from None
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            raise SourceError("response was not JSON") from None
         rows = payload.get("observations") if isinstance(payload, dict) else None
         if not isinstance(rows, list):
             raise SourceError("no observations in the response")
@@ -543,6 +553,8 @@ def fetch_fred(config: dict[str, Any], http: Http, now: datetime) -> list[Event]
             if not start <= published <= end:
                 continue  # not this window's to report, whatever the response says
             # Never earlier than the day it describes, whatever the publication day says.
+            if observed > today:
+                continue  # nothing is observed in the future
             public = datetime.combine(max(published, observed), clock(23, 59, 59), _NEW_YORK)
             uid = f"{series}:{observed.isoformat()}"
             events[uid] = Event(
