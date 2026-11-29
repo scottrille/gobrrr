@@ -245,8 +245,10 @@ NEEDS_HUMAN: list[dict[str, str]] = [
     {
         "title": "Contact address for SEC EDGAR requests",
         "detail": "The SEC asks automated clients to identify themselves with a contact email "
-        "in the User-Agent. Requests currently use a generic name and work, but may be "
-        "throttled. Say which address to use, or leave it generic.",
+        "in the User-Agent. Requests use a generic name without one and work, but may be "
+        "throttled. Add the address to .env.secret as SEC_EDGAR_CONTACT. It is sent to "
+        "sec.gov and nowhere else.",
+        "secret": "SEC_EDGAR_CONTACT",
     },
     {
         "title": "Reddit API credentials",

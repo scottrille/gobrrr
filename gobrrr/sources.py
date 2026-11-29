@@ -34,10 +34,14 @@ import feedparser
 import httpx
 
 from gobrrr import almanac, db
-from gobrrr.config import paths, secret
+from gobrrr.config import has_secret, paths, secret
 from gobrrr.eod import RateLimiter
 
 USER_AGENT = "gobrrr/0.1 (market research bot)"
+# The SEC asks automated clients to name a contact in the User-Agent. The owner's address
+# is a secret like any other: it goes to sec.gov and nowhere else, and is never stored.
+SEC_CONTACT = "SEC_EDGAR_CONTACT"
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_TITLE = 500
 MAX_BODY = 4000
@@ -88,6 +92,17 @@ def _is_public(address: str) -> bool:
         return ipaddress.ip_address(address).is_global
     except ValueError:
         return False
+
+
+def identity_for(host: str) -> dict[str, str]:
+    """Extra headers for one host. Only sec.gov gets any: the owner's contact address."""
+    host = host.lower().rstrip(".")
+    if (host == "sec.gov" or host.endswith(".sec.gov")) and has_secret(SEC_CONTACT):
+        contact = secret(SEC_CONTACT)
+        # Anything that is not plainly an address is left out, so it cannot add a header.
+        if _EMAIL.fullmatch(contact):
+            return {"User-Agent": f"gobrrr research {contact}"}
+    return {}
 
 
 class Http:
@@ -171,7 +186,9 @@ class Http:
                 with self._client.stream(
                     "GET",
                     pinned,
-                    headers={**(headers or {}), "Host": host_header},
+                    # Decided per hop from the checked name, so a redirect to another
+                    # host does not carry it along.
+                    headers={**identity_for(name), **(headers or {}), "Host": host_header},
                     # Certificates are verified against the name, not the address.
                     extensions={"sni_hostname": name},
                 ) as response:

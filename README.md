@@ -46,6 +46,7 @@ signed in to your subscription.
 ```
 echo "EODDATA_API_KEY=..." > .env.secret
 echo "FRED_API_KEY=..." >> .env.secret    # optional: macro series from FRED
+echo "SEC_EDGAR_CONTACT=you@example.com" >> .env.secret    # optional: sent to sec.gov only
 make setup
 make backfill     # about an hour the first time
 make status
