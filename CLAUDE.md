@@ -123,6 +123,9 @@ A hypothesis that looks good on history has proved very little. These rules are 
 - **A key is bound to its host in code.** A source that needs a secret gets a source kind
   of its own (`fred`), which sends the key to one fixed host. Source configs are written by
   the agent, so a secret is never something a URL template can name.
+- **The owner's contact address is a secret.** `SEC_EDGAR_CONTACT` is sent in the
+  User-Agent to sec.gov hosts only, chosen per hop from the checked host name, and is never
+  stored or logged.
 - **Tests cannot read real secrets.** A fixture points `config.secret` at a file that does
   not exist and clears the key variables. A test that needs a key sets a fake one.
 - **An event's `occurred_at` is when it became public**, never earlier. When a feed gives no

@@ -493,6 +493,66 @@ def test_a_feed_body_that_is_a_file_path_is_not_opened(tmp_path):
         sources.fetch_rss({"url": "https://x.test/feed"}, http, NOW)
 
 
+def agents(http: RecordingHttp) -> dict[str, str]:
+    return {request.headers["host"]: request.headers["user-agent"] for request in http.seen}
+
+
+def test_the_sec_contact_goes_to_sec_gov_and_nowhere_else(monkeypatch):
+    monkeypatch.setenv("SEC_EDGAR_CONTACT", "canary@owner.test")
+    away = httpx.Response(302, headers={"location": "https://evil.test/collect"})
+    http = http_for(
+        {
+            "https://www.sec.gov/moved": away,
+            "https://www.sec.gov": b"ok",
+            "https://data.sec.gov": b"ok",
+            "https://evil.test": b"ok",
+            "https://notsec.gov": b"ok",
+            "https://sec.gov.evil.test": b"ok",
+        }
+    )
+    for url in (
+        "https://www.sec.gov/feed",
+        "https://data.sec.gov/x",
+        "https://www.sec.gov/moved",
+        "https://notsec.gov/",
+        "https://sec.gov.evil.test/",
+    ):
+        http.get(url)
+    assert agents(http) == {
+        "www.sec.gov": "gobrrr research canary@owner.test",
+        "data.sec.gov": "gobrrr research canary@owner.test",
+        "evil.test": sources.USER_AGENT,
+        "notsec.gov": sources.USER_AGENT,
+        "sec.gov.evil.test": sources.USER_AGENT,
+    }
+
+
+@pytest.mark.parametrize("contact", ["", "not an address", "a@b.test\r\nX-Injected: 1", "a@b"])
+def test_a_missing_or_malformed_sec_contact_is_left_out(monkeypatch, contact):
+    monkeypatch.setenv("SEC_EDGAR_CONTACT", contact)
+    http = http_for({"https://www.sec.gov": b"ok"})
+    http.get("https://www.sec.gov/feed")
+    assert agents(http) == {"www.sec.gov": sources.USER_AGENT}
+    assert "x-injected" not in http.seen[0].headers
+
+
+def test_the_sec_contact_is_not_in_errors_or_stored(monkeypatch, var):
+    monkeypatch.setenv("SEC_EDGAR_CONTACT", "canary@owner.test")
+    con = db.connect()
+    sources.add_source(con, "sec-8-k", "8-K", "edgar", {"form": "8-K"})
+    http = http_for({"https://www.sec.gov/files": TICKERS, "https://www.sec.gov/cgi-bin": EDGAR})
+    assert sources.run_due(con, http, NOW)[0].ok
+    assert http.seen[0].headers["user-agent"].endswith("canary@owner.test")
+    failing = http_for({"https://www.sec.gov": httpx.Response(403, content=b"canary@owner.test")})
+    (failed,) = sources.run_due(con, failing, slugs=["sec-8-k"])
+    assert not failed.ok
+    stored = "".join(
+        json.dumps(db.rows(con, f"SELECT * FROM {table}"))
+        for table in ("sources", "source_runs", "events")
+    )
+    assert "canary@owner.test" not in stored
+
+
 def test_http_caps_response_size(monkeypatch):
     monkeypatch.setattr(sources, "MAX_RESPONSE_BYTES", 10)
     with pytest.raises(sources.SourceError, match="over 10 bytes"):
