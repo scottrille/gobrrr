@@ -155,9 +155,14 @@ def add_source(
     """Register a new signal source and fetch it once to prove it works.
 
     kind is one of: rss (config: url), json (config: url, items, uid, title, and optionally
-    body, link, time, time_format, data, headers), edgar (config: form), almanac.
+    body, link, time, time_format, data, headers), edgar (config: form), almanac, and fred
+    (config: series, a FRED series id such as DGS10 or ICSA).
     For json, uid/title/body/link are templates such as "{id}" or "Kp index {Kp}" with dotted
     paths into each item; "{_today}" in a uid makes a once-a-day snapshot.
+
+    A fred source needs no URL and brings ten years of history: one event per observation,
+    with data.value as first released and known_date the day it was published. Read it with
+    `CAST(json_extract(data, '$.value') AS DOUBLE)`.
 
     Only public http(s) URLs work. If a source needs a key, a login or new code, do not add
     it: file it with request_owner instead. rationale says why it might predict anything.

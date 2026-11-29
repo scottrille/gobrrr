@@ -72,6 +72,11 @@ A hypothesis that looks good on history has proved very little. These rules are 
     rewritten on a guess**: a real 50 percent crash looks the same in daily bars. Instead a
     study leaves out any trade held across a gap and says how many, and the book voids such a
     bet. The rule misfires both ways (it flags GME's real doubling on 2021-01-29).
+  - *FRED events are first releases, dated by day.* A `fred` event carries the value first
+    published and the day FRED first showed it, placed at the end of that day in New York.
+    Revisions are not recorded, and a study enters a day later than a trader watching an
+    08:30 release could. FRED's record of publication days is shorter than ten years for
+    some series (three years for the licensed bond spreads).
   - *Bets on SPY* cannot be measured against SPY. They are measured against SPY's average
     return over a holding period of the same length (`study.benchmark_drift`).
 
@@ -115,6 +120,11 @@ A hypothesis that looks good on history has proved very little. These rules are 
   connects to the address it checked, and caps the response size.
 - **Only the owner's new chat message instructs the agent.** Chat history is passed as JSON,
   for context, so an earlier reply cannot pose as an owner turn.
+- **A key is bound to its host in code.** A source that needs a secret gets a source kind
+  of its own (`fred`), which sends the key to one fixed host. Source configs are written by
+  the agent, so a secret is never something a URL template can name.
+- **Tests cannot read real secrets.** A fixture points `config.secret` at a file that does
+  not exist and clears the key variables. A test that needs a key sets a fake one.
 - **An event's `occurred_at` is when it became public**, never earlier. When a feed gives no
   time, or a future one, the fetch time is used.
 - **Prefer a registry row to new machinery.** Adding a signal source, a metric or a view

@@ -31,6 +31,19 @@ def _edgar(form: str, minutes: int, why: str) -> dict[str, Any]:
     }
 
 
+def _fred(series: str, name: str, minutes: int, why: str) -> dict[str, Any]:
+    return {
+        "slug": "fred-" + series.lower(),
+        "name": f"FRED: {name}",
+        "kind": "fred",
+        "config": {"series": series},
+        "interval_minutes": minutes,
+        "rationale": why,
+        # Seeded as needs_human until this secret is present.
+        "needs": "FRED_API_KEY",
+    }
+
+
 CATALOG: list[dict[str, Any]] = [
     # Company filings
     _edgar("8-K", 5, "Material events: earnings, guidance, executive departures, deals."),
@@ -200,16 +213,34 @@ CATALOG: list[dict[str, Any]] = [
         "interval_minutes": 360,
         "rationale": "Calendar effects: turn of the month, expiry weeks, lunar cycle.",
     },
+    # Macro series from FRED, each with ten years of first-release values and dates
+    _fred("DGS10", "10-year Treasury yield", 360, "The discount rate for everything else."),
+    _fred("DGS2", "2-year Treasury yield", 360, "The market's read of the Fed's next moves."),
+    _fred(
+        "T10Y2Y", "10-year minus 2-year Treasury spread", 360, "Curve inversions and steepening."
+    ),
+    _fred("BAMLH0A0HYM2", "High-yield bond spread", 360, "Credit stress tends to lead equities."),
+    _fred("VIXCLS", "VIX close", 360, "Implied volatility: fear spikes and complacency."),
+    _fred("DTWEXBGS", "Broad trade-weighted dollar index", 360, "Dollar strength hits exporters."),
+    _fred("DCOILWTICO", "WTI crude oil price", 360, "Energy costs and energy-sector revenue."),
+    _fred("ICSA", "Initial jobless claims", 360, "The most timely weekly read on layoffs."),
+    _fred("NFCI", "Chicago Fed financial conditions index", 360, "Tightening or loosening credit."),
+    _fred("UNRATE", "Unemployment rate", 720, "The monthly jobs report's headline number."),
+    _fred("PAYEMS", "Nonfarm payrolls", 720, "The monthly jobs report's other headline."),
+    _fred("CPIAUCSL", "Consumer price index", 720, "Inflation surprises move rate expectations."),
+    _fred("UMCSENT", "Michigan consumer sentiment", 720, "Household mood ahead of spending."),
 ]
 
 # Sources that were tried and need something from the owner before they can be used.
+# An entry with "secret" is asked for only while that secret is missing.
 NEEDS_HUMAN: list[dict[str, str]] = [
     {
         "title": "FRED API key for macro series",
         "detail": "The St. Louis Fed's FRED API has yields, spreads, claims and hundreds of "
         "other series, with revision history. It needs a free key from "
         "https://fred.stlouisfed.org/docs/api/api_key.html. Add it to .env.secret as "
-        "FRED_API_KEY.",
+        "FRED_API_KEY, then run `brrr source seed` to switch the FRED sources on.",
+        "secret": "FRED_API_KEY",
     },
     {
         "title": "Contact address for SEC EDGAR requests",

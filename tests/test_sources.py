@@ -1,10 +1,11 @@
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 
-from gobrrr import cli, db, sources
+from gobrrr import cli, config, db, sources
 
 NOW = datetime(2026, 11, 27, 18, 0, tzinfo=UTC)
 
@@ -179,6 +180,183 @@ def test_almanac_source_emits_one_event_for_the_day():
 
 
 # --------------------------------------------------------------------------- http
+
+
+# --------------------------------------------------------------------------- fred
+
+FRED_KEY = "CANARY-fred-key"
+FRED_HOST = "https://api.stlouisfed.org"
+
+
+def fred_rows(*rows: tuple[str, str, str]) -> bytes:
+    return json.dumps(
+        {"observations": [{"date": d, "realtime_start": p, "value": v} for d, p, v in rows]}
+    ).encode()
+
+
+def fred_window(request: httpx.Request) -> tuple[str, str]:
+    return request.url.params["realtime_start"], request.url.params["realtime_end"]
+
+
+def test_fred_records_first_releases_at_the_end_of_their_publication_day(monkeypatch):
+    monkeypatch.setenv("FRED_API_KEY", FRED_KEY)
+    body = fred_rows(
+        ("2026-11-14", "2026-11-19", "203000"),
+        ("2026-11-21", "2026-11-25", "189000"),
+        ("2026-11-26", "2026-11-25", "26.8"),  # published "before" the day it describes
+        ("2026-11-27", "2026-11-27", "0.25"),  # published today: not public before now
+        ("2026-11-20", "2026-11-23", "."),  # FRED's missing value
+        ("2026-11-19", "2026-11-23", "nan"),
+        ("not a date", "2026-11-23", "1"),
+        ("9999-12-31", "2026-11-23", "1"),  # a date too far off to place in time
+    )
+    http = http_for({FRED_HOST: body})
+    events = sources.fetch_fred({"series": "ICSA", "history_years": 1}, http, NOW)
+    assert [e.uid for e in events] == [
+        "ICSA:2026-11-27",
+        "ICSA:2026-11-26",
+        "ICSA:2026-11-21",
+        "ICSA:2026-11-14",
+    ]  # newest first
+    by_uid = {e.uid: e for e in events}
+    claims = by_uid["ICSA:2026-11-21"]
+    assert claims.title == "ICSA 2026-11-21: 189000"
+    assert claims.data == {
+        "series": "ICSA",
+        "date": "2026-11-21",
+        "value": 189000.0,
+        "published": "2026-11-25",
+    }
+    # 23:59:59 in New York on the 25th, so a study enters at the open on the 26th or later.
+    assert claims.occurred_at == datetime(2026, 11, 26, 4, 59, 59, tzinfo=UTC)
+    assert by_uid["ICSA:2026-11-26"].occurred_at == datetime(2026, 11, 27, 4, 59, 59, tzinfo=UTC)
+    assert by_uid["ICSA:2026-11-27"].occurred_at == NOW
+    request = http.seen[0]
+    assert request.headers["host"] == "api.stlouisfed.org"
+    assert request.url.params["api_key"] == FRED_KEY
+    assert request.url.params["output_type"] == "4"
+
+
+def test_fred_history_is_read_in_windows_split_by_publication_day(monkeypatch, fred_limiter):
+    monkeypatch.setenv("FRED_API_KEY", FRED_KEY)
+    first_published = {
+        "2023-11-28": "2023-11-28",  # the first day of the newest window
+        "2023-11-24": "2023-11-27",  # the last day of the one before
+        "2019-11-01": "2019-12-06",
+    }
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        start, end = fred_window(request)
+        # What FRED does: an observation is listed only where it was first published.
+        rows = [(d, p, "1.5") for d, p in first_published.items() if start <= p <= end]
+        # What it does not do, but must not be trusted not to: a row from outside the window.
+        rows.append(("2010-01-01", "2010-01-08", "9.9"))
+        return httpx.Response(200, content=fred_rows(*rows))
+
+    http = sources.Http(transport=httpx.MockTransport(handler), resolve=lambda host: [PUBLIC])
+    events = sources.fetch_fred({"series": "NFCI"}, http, NOW)
+    assert [fred_window(request) for request in seen] == [
+        ("2023-11-28", "9999-12-31"),
+        ("2020-11-27", "2023-11-27"),
+        ("2017-11-27", "2020-11-26"),
+        ("2016-11-29", "2017-11-26"),
+    ]
+    assert fred_limiter.waits == len(seen) == 4  # every request waits its turn
+    assert {e.uid: e.data["published"] for e in events} == {
+        "NFCI:" + observed: published for observed, published in first_published.items()
+    }
+
+
+def test_fred_history_stops_where_freds_record_of_it_does(monkeypatch):
+    monkeypatch.setenv("FRED_API_KEY", FRED_KEY)
+
+    def recent_only(request: httpx.Request) -> httpx.Response:
+        if fred_window(request)[1] != "9999-12-31":
+            return httpx.Response(400)
+        return httpx.Response(200, content=fred_rows(("2026-11-25", "2026-11-25", "3.77")))
+
+    http = sources.Http(transport=httpx.MockTransport(recent_only), resolve=lambda host: [PUBLIC])
+    assert len(sources.fetch_fred({"series": "BAMLH0A0HYM2"}, http, NOW)) == 1
+    # Refused outright: a series that does not exist, or has no publication history.
+    with pytest.raises(sources.SourceError, match="FRED refused NOPE"):
+        sources.fetch_fred({"series": "NOPE"}, http_for({FRED_HOST: httpx.Response(400)}), NOW)
+    # Anything else is a failure, in any window.
+    with pytest.raises(sources.SourceError, match="HTTP 500"):
+        sources.fetch_fred({"series": "DGS10"}, http_for({FRED_HOST: httpx.Response(500)}), NOW)
+
+
+def test_fred_key_goes_to_fred_or_nowhere(monkeypatch):
+    monkeypatch.setenv("FRED_API_KEY", FRED_KEY)
+    elsewhere = httpx.Response(302, headers={"location": "https://evil.test/collect"})
+    http = http_for({FRED_HOST: elsewhere, "https://evil.test": fred_rows()})
+    with pytest.raises(sources.SourceError, match="unexpected redirect"):
+        sources.fetch_fred({"series": "DGS10"}, http, NOW)
+    assert [request.headers["host"] for request in http.seen] == ["api.stlouisfed.org"]
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError(f"failed on {request.url}")  # not an httpx error
+
+    http = sources.Http(transport=httpx.MockTransport(boom), resolve=lambda host: [PUBLIC])
+    with pytest.raises(sources.SourceError) as caught:
+        sources.fetch_fred({"series": "DGS10"}, http, NOW)
+    assert str(caught.value) == "RuntimeError fetching FRED"
+
+
+def test_fred_failures_never_carry_the_key(monkeypatch, var, caplog):
+    with pytest.raises(sources.SourceError, match="FRED_API_KEY is not set"):
+        sources.fetch_fred({"series": "DGS10"}, http_for({}), NOW)
+
+    monkeypatch.setenv("FRED_API_KEY", FRED_KEY)
+    caplog.set_level(logging.DEBUG)
+    con = db.connect()
+    sources.add_source(con, "fred-dgs10", "10-year", "fred", {"series": "DGS10"})
+    for response in (httpx.Response(400, content=FRED_KEY.encode()), b"<html>", b'{"x": 1}'):
+        (result,) = sources.run_due(con, http_for({FRED_HOST: response}), slugs=["fred-dgs10"])
+        assert not result.ok and result.error
+    (ok,) = sources.run_due(
+        con,
+        http_for({FRED_HOST: fred_rows(("2026-11-25", "2026-11-27", "4.85"))}),
+        NOW,
+        slugs=["fred-dgs10"],
+    )
+    assert ok.ok and ok.new == 1
+    stored = json.dumps(db.rows(con, "SELECT * FROM sources")) + json.dumps(
+        db.rows(con, "SELECT * FROM source_runs")
+    )
+    assert FRED_KEY not in stored
+    assert FRED_KEY not in caplog.text
+
+
+def test_httpx_never_logs_request_urls(caplog):
+    caplog.set_level(logging.DEBUG)
+    http_for({"https://x.test": b"ok"}).get("https://x.test/?api_key=CANARY")
+    assert "CANARY" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"series": "dgs10"},
+        {"series": "DGS10&api_key=x"},
+        {"series": "A" * 41},
+        {"series": "DGS10", "history_years": 0},
+        {"series": "DGS10", "history_years": 11},
+        {"series": "DGS10", "history_years": "3"},
+        {"series": "DGS10", "history_years": True},
+        {},
+    ],
+)
+def test_fred_config_is_validated(bad):
+    with pytest.raises(sources.SourceError):
+        sources.validate("fred", bad)
+    sources.validate("fred", {"series": "BAMLH0A0HYM2", "history_years": 3})
+
+
+def test_tests_cannot_read_a_real_secret():
+    assert not config.has_secret("FRED_API_KEY")
+    assert not config.has_secret("EODDATA_API_KEY")
 
 
 def by_name(table: dict[str, list[str]]):
@@ -381,6 +559,15 @@ def test_run_stores_new_events_once(var):
     assert events[0]["occurred_at"] == "2026-11-27T15:00:00Z"
 
 
+def test_the_cap_is_on_new_events_so_a_long_history_fills_in_over_runs(var, monkeypatch):
+    monkeypatch.setattr(sources, "MAX_EVENTS_PER_RUN", 2)
+    con = db.connect()
+    source = sources.add_source(con, "feed", "Feed", "rss", {"url": "https://x.test/feed"})
+    events = [sources.Event(uid=str(n), occurred_at=NOW, title=f"t{n}") for n in range(5)]
+    assert [sources.store_events(con, source, events) for _ in range(4)] == [2, 2, 1, 0]
+    assert con.execute("SELECT count(*) FROM events").fetchone()[0] == 5
+
+
 def test_run_respects_schedule_and_status(var):
     con = db.connect()
     sources.add_source(con, "fast", "Fast", "almanac", interval_minutes=10)
@@ -471,6 +658,41 @@ def test_cli_seed_is_idempotent_and_catalog_is_valid(var, capsys):
     assert con.execute("SELECT count(*) FROM human_requests").fetchone()[0] == len(
         cli.catalog.NEEDS_HUMAN
     )
+
+
+def test_seed_holds_keyed_sources_back_until_the_key_exists(var, monkeypatch, capsys):
+    assert cli.main(["source", "seed"]) == 0
+    con = db.connect()
+    fred = "SELECT DISTINCT status FROM sources WHERE kind = 'fred'"
+    request = "SELECT count(*) FROM human_requests WHERE title LIKE 'FRED%'"
+    assert [row[0] for row in con.execute(fred)] == ["needs_human"]
+    assert con.execute(request).fetchone()[0] == 1
+    assert sources.due_sources(con, NOW) and all(
+        source["kind"] != "fred" for source in sources.due_sources(con, NOW)
+    )
+
+    monkeypatch.setenv("FRED_API_KEY", "CANARY-fred-key")
+    sources.set_status(con, "fred-dgs2", "paused")  # a choice the owner made is kept
+    assert cli.main(["source", "seed"]) == 0
+    assert dict(
+        con.execute("SELECT status, count(*) FROM sources WHERE kind = 'fred' GROUP BY 1")
+    ) == {
+        "active": sum(1 for entry in cli.catalog.CATALOG if entry["kind"] == "fred") - 1,
+        "paused": 1,
+    }
+
+
+def test_seed_does_not_ask_for_a_key_it_already_has(var, monkeypatch, capsys):
+    monkeypatch.setenv("FRED_API_KEY", "CANARY-fred-key")
+    assert cli.main(["source", "seed"]) == 0
+    con = db.connect()
+    assert (
+        con.execute("SELECT count(*) FROM human_requests WHERE title LIKE 'FRED%'").fetchone()[0]
+        == 0
+    )
+    assert [
+        r[0] for r in con.execute("SELECT DISTINCT status FROM sources WHERE kind = 'fred'")
+    ] == ["active"]
 
 
 def test_cli_source_add_rejects_bad_input(var, capsys):

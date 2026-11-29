@@ -15,6 +15,7 @@ from gobrrr import (
     api,
     book,
     catalog,
+    config,
     db,
     hypotheses,
     ingest,
@@ -148,10 +149,22 @@ def cmd_source_seed(args: argparse.Namespace) -> int:
     con = db.connect()
     before = con.execute("SELECT count(*) FROM sources").fetchone()[0]
     for entry in catalog.CATALOG:
-        sources.add_source(con, origin="seed", **entry)
+        entry = dict(entry)
+        needs = entry.pop("needs", None)
+        ready = needs is None or config.has_secret(needs)
+        sources.add_source(con, origin="seed", status="active" if ready else "needs_human", **entry)
+        if needs and ready:
+            # A source seeded before its key arrived is switched on now.
+            con.execute(
+                "UPDATE sources SET status = 'active', consecutive_failures = 0 "
+                "WHERE slug = ? AND status = 'needs_human' AND origin = 'seed'",
+                (entry["slug"],),
+            )
     after = con.execute("SELECT count(*) FROM sources").fetchone()[0]
     requests = 0
     for request in catalog.NEEDS_HUMAN:
+        if request.get("secret") and config.has_secret(request["secret"]):
+            continue
         exists = con.execute(
             "SELECT 1 FROM human_requests WHERE title = ?", (request["title"],)
         ).fetchone()

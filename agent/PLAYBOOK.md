@@ -63,6 +63,14 @@ Say these when they matter to a conclusion:
 - Recorded events start when each source was added. Most have no history yet, so
   event-based hypotheses cannot be backtested far. Mechanical ones on prices, indices and the
   almanac can.
+- The exception is `fred` sources (macro series: yields, spreads, claims, jobs, prices).
+  Each carries up to ten years of history, one event per observation, with the value as
+  first released and `known_date` the day it was published. Read the number with
+  `CAST(json_extract(data, '$.value') AS DOUBLE)` and the source by its slug, such as
+  `source = 'fred-icsa'`. Limits: revisions are not recorded; the publication hour is not
+  known, so entry is the open after the publication day; and a macro release is one event
+  for the whole market, so ten years of a monthly series is about 120 observations.
+  Any other FRED series can be added with `add_source`, kind `fred`.
 
 ## A research cycle
 

@@ -16,6 +16,7 @@ import html
 import io
 import ipaddress
 import json
+import math
 import re
 import socket
 import sqlite3
@@ -23,15 +24,18 @@ import string
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as clock
 from typing import Any
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
 import feedparser
 import httpx
 
 from gobrrr import almanac, db
-from gobrrr.config import paths
+from gobrrr.config import paths, secret
+from gobrrr.eod import RateLimiter
 
 USER_AGENT = "gobrrr/0.1 (market research bot)"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -45,6 +49,14 @@ STATUSES = ("active", "paused", "needs_human", "broken")
 
 class SourceError(RuntimeError):
     pass
+
+
+class StatusError(SourceError):
+    """The host answered with something other than 200. Carries the status, never the body."""
+
+    def __init__(self, status: int, host: str) -> None:
+        super().__init__(f"HTTP {status} from {host}")
+        self.status = status
 
 
 @dataclass
@@ -127,12 +139,16 @@ class Http:
         if peer and not _is_public(str(peer[0])):
             raise SourceError(f"refusing non-public host {name!r}")
 
-    def get(self, url: str, headers: dict[str, str] | None = None) -> bytes:
+    def get(self, url: str, headers: dict[str, str] | None = None, redirects: bool = True) -> bytes:
+        """Fetch a URL. `redirects=False` is for a request that carries a key: it goes to
+        the host it was written for or fails."""
         for _ in range(self.MAX_REDIRECTS + 1):
             candidates, host_header, name = self._pinned(url)
             outcome = self._get_one(candidates, host_header, name, headers)
             if isinstance(outcome, bytes):
                 return outcome
+            if not redirects:
+                raise SourceError(f"unexpected redirect from {name}")
             # A redirect. Headers given for one host are not passed on to another.
             url = urljoin(url, outcome)
             if urlsplit(url).hostname != name:
@@ -163,7 +179,7 @@ class Http:
                     if response.is_redirect and response.headers.get("location"):
                         return str(response.headers["location"])
                     if response.status_code != 200:
-                        raise SourceError(f"HTTP {response.status_code} from {name}")
+                        raise StatusError(response.status_code, name)
                     chunks, size = [], 0
                     for chunk in response.iter_bytes():
                         size += len(chunk)
@@ -437,17 +453,139 @@ def fetch_almanac(config: dict[str, Any], http: Http, now: datetime) -> list[Eve
     ]
 
 
+FRED_URL = "https://api.stlouisfed.org/fred/series/observations"
+FRED_KEY = "FRED_API_KEY"
+# FRED refuses a request that spans too many publication dates, so history is read in
+# windows. Four years of a daily series is accepted; three leaves room.
+FRED_WINDOW = timedelta(days=3 * 365)
+# How far an observation's date can trail its first publication (quarterly data, shutdowns).
+FRED_LAG = timedelta(days=400)
+FRED_MAX_YEARS = 10
+# FRED answers 429 above about two requests a second. Every series shares this limiter, so
+# a round over many series, or a backfill, stays well under it.
+FRED_LIMITER = RateLimiter(per_minute=60)
+_FRED_SERIES = re.compile(r"[A-Z0-9_]{1,40}")
+_NEW_YORK = ZoneInfo("America/New_York")
+
+
+def _fred_date(value: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def fetch_fred(config: dict[str, Any], http: Http, now: datetime) -> list[Event]:
+    """One series from the St. Louis Fed's FRED, as first published.
+
+    config: {series, history_years (optional, default and most 10)}
+
+    Each observation becomes one event carrying the value of its first release, dated the
+    day FRED first showed it. FRED records that day but not the hour, so the event is placed
+    at the end of it in New York: a study enters at the next open, which is a day later than
+    a trader watching an 08:30 release could have. Later revisions are not recorded.
+    History goes back as far as FRED's own record of publication days, which for some
+    series is less than was asked for.
+
+    The key is sent to api.stlouisfed.org and nowhere else, which is why this is a source
+    kind of its own and not a URL template: a template would let a source send it anywhere.
+    """
+    series = str(config["series"])
+    try:
+        key = secret(FRED_KEY)
+    except RuntimeError:
+        raise SourceError(f"{FRED_KEY} is not set") from None
+    years = min(int(config.get("history_years") or FRED_MAX_YEARS), FRED_MAX_YEARS)
+    today = now.astimezone(_NEW_YORK).date()
+    oldest = today - timedelta(days=365 * max(years, 1))
+    # Windows split time by publication day. FRED lists an observation only in the window
+    # holding its first publication (checked live: one published earlier is left out), so
+    # the windows together give each observation once.
+    events: dict[str, Event] = {}
+    end = today
+    while end >= oldest:
+        start = max(end - FRED_WINDOW, oldest)
+        query = urlencode(
+            {
+                "series_id": series,
+                "output_type": 4,  # the first release of each observation
+                "realtime_start": start.isoformat(),
+                "realtime_end": "9999-12-31" if end == today else end.isoformat(),
+                "observation_start": (start - FRED_LAG).isoformat(),
+                "file_type": "json",
+                "api_key": key,
+            }
+        )
+        FRED_LIMITER.wait()
+        try:
+            raw = http.get(f"{FRED_URL}?{query}", redirects=False)
+        except StatusError as exc:
+            if exc.status != 400:
+                raise
+            if end == today:
+                raise SourceError(
+                    f"FRED refused {series}: no such series, or it has no publication history"
+                ) from None
+            # FRED answers 400 for a window older than its record of the series (licensed
+            # series keep three years). The history simply ends here.
+            break
+        except SourceError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the URL holds the key; keep only the type
+            raise SourceError(f"{type(exc).__name__} fetching FRED") from None
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            raise SourceError("response was not JSON") from None
+        rows = payload.get("observations") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise SourceError("no observations in the response")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            observed, published = _fred_date(row.get("date")), _fred_date(row.get("realtime_start"))
+            try:
+                value = float(str(row.get("value")))  # a missing value is "."
+            except ValueError:
+                continue
+            if observed is None or published is None or not math.isfinite(value):
+                continue
+            if not start <= published <= end:
+                continue  # not this window's to report, whatever the response says
+            # Never earlier than the day it describes, whatever the publication day says.
+            if observed > today:
+                continue  # nothing is observed in the future
+            public = datetime.combine(max(published, observed), clock(23, 59, 59), _NEW_YORK)
+            uid = f"{series}:{observed.isoformat()}"
+            events[uid] = Event(
+                uid=uid,
+                occurred_at=min(public.astimezone(UTC), now),
+                title=f"{series} {observed.isoformat()}: {value:g}",
+                data={
+                    "series": series,
+                    "date": observed.isoformat(),
+                    "value": value,
+                    "published": published.isoformat(),
+                },
+            )
+        end = start - timedelta(days=1)
+    # Newest first: a run stores a capped number of new events, and the latest matter most.
+    return sorted(events.values(), key=lambda event: event.uid, reverse=True)
+
+
 FETCHERS: dict[str, Fetcher] = {
     "rss": fetch_rss,
     "json": fetch_json,
     "edgar": fetch_edgar,
     "almanac": fetch_almanac,
+    "fred": fetch_fred,
 }
 REQUIRED_CONFIG: dict[str, tuple[str, ...]] = {
     "rss": ("url",),
     "json": ("url", "uid", "title"),
     "edgar": ("form",),
     "almanac": (),
+    "fred": ("series",),
 }
 
 
@@ -467,6 +605,18 @@ def validate(kind: str, config: dict[str, Any]) -> None:
         raise SourceError("source URLs must be http or https")
     if kind == "edgar" and not re.fullmatch(r"[A-Za-z0-9/ -]{1,20}", str(config["form"])):
         raise SourceError("edgar form must be a form type such as 8-K")
+    if kind == "fred":
+        if not _FRED_SERIES.fullmatch(str(config["series"])):
+            raise SourceError("fred series must be a FRED series id such as DGS10")
+        years = config.get("history_years", FRED_MAX_YEARS)
+        if (
+            isinstance(years, bool)
+            or not isinstance(years, int)
+            or not 1 <= years <= FRED_MAX_YEARS
+        ):
+            raise SourceError(
+                f"fred history_years must be a whole number from 1 to {FRED_MAX_YEARS}"
+            )
 
 
 def add_source(
@@ -534,10 +684,16 @@ class RunResult:
 
 
 def store_events(con: sqlite3.Connection, source_id: int, events: list[Event]) -> int:
-    """Insert events not seen before. Returns how many were new."""
+    """Insert events not seen before, at most MAX_EVENTS_PER_RUN of them. Returns how many.
+
+    The cap is on new events, not on the list, so a source with a long history fills in
+    over several runs and never gets stuck behind events it has already stored.
+    """
     fetched_at = db.now()
     new = 0
-    for event in events[:MAX_EVENTS_PER_RUN]:
+    for event in events:
+        if new >= MAX_EVENTS_PER_RUN:
+            break
         new += con.execute(
             "INSERT OR IGNORE INTO events (source_id, uid, occurred_at, fetched_at, title, "
             "body, url, symbols, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
