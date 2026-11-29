@@ -6,8 +6,34 @@ from datetime import date, timedelta
 import duckdb
 import pytest
 
-from gobrrr import db
+from gobrrr import db, sources
 from gobrrr.config import paths
+
+
+@pytest.fixture(autouse=True)
+def no_real_secrets(tmp_path, monkeypatch):
+    """No test may read the real secrets file, or a key left in the environment."""
+    monkeypatch.setenv("GOBRRR_SECRETS_FILE", str(tmp_path / "no-such-secrets-file"))
+    for name in ("EODDATA_API_KEY", "FRED_API_KEY", "SEC_EDGAR_CONTACT"):
+        monkeypatch.delenv(name, raising=False)
+
+
+class CountingLimiter:
+    """Stands in for a rate limiter: counts the waits and never sleeps."""
+
+    def __init__(self) -> None:
+        self.waits = 0
+
+    def wait(self) -> None:
+        self.waits += 1
+
+
+@pytest.fixture(autouse=True)
+def fred_limiter(monkeypatch):
+    """No test sleeps for FRED's rate limit."""
+    limiter = CountingLimiter()
+    monkeypatch.setattr(sources, "FRED_LIMITER", limiter)
+    return limiter
 
 
 @pytest.fixture

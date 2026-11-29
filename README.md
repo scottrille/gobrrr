@@ -13,8 +13,9 @@ Built so far:
   derives the trading calendar from SPY, and selects a tradeable universe: US listings at $5
   or more with a 20 day average dollar volume of $25M or more.
 - **Signal sources.** A registry of sources (RSS and Atom feeds, JSON APIs, SEC EDGAR filings,
-  a calendar almanac) fetched on a schedule into an event store. `brrr source seed` registers
-  22 working sources, and files requests for the ones that need a key from you.
+  FRED macro series, a calendar almanac) fetched on a schedule into an event store.
+  `brrr source seed` registers 35 sources and files requests for what needs you. The 13 FRED
+  series wait for `FRED_API_KEY`, and each brings up to ten years of first-release history.
 
 - **Hypotheses and backtests.** A hypothesis is written down, then tested with an event
   study: the return after each signal, against SPY, with the last 30 percent of history held
@@ -44,6 +45,7 @@ signed in to your subscription.
 
 ```
 echo "EODDATA_API_KEY=..." > .env.secret
+echo "FRED_API_KEY=..." >> .env.secret    # optional: macro series from FRED
 make setup
 make backfill     # about an hour the first time
 make status

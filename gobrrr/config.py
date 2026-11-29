@@ -77,15 +77,28 @@ def paths() -> Paths:
     )
 
 
+def secrets_file() -> Path:
+    """Where secrets are kept. Tests point this away from the real file."""
+    return Path(os.environ.get("GOBRRR_SECRETS_FILE", ROOT / ".env.secret"))
+
+
 def secret(name: str) -> str:
-    """Return a secret from the environment, falling back to .env.secret."""
+    """Return a secret from the environment, falling back to the secrets file."""
     value = os.environ.get(name)
     if value:
         return value
-    env_file = ROOT / ".env.secret"
+    env_file = secrets_file()
     if env_file.exists():
         for line in env_file.read_text().splitlines():
             key, sep, val = line.strip().partition("=")
-            if sep and key.strip() == name:
+            if sep and key.strip() == name and val.strip().strip("'\""):
                 return val.strip().strip("'\"")
     raise RuntimeError(f"{name} is not set in the environment or in .env.secret")
+
+
+def has_secret(name: str) -> bool:
+    try:
+        secret(name)
+    except RuntimeError:
+        return False
+    return True
