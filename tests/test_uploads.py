@@ -8,7 +8,7 @@ import duckdb
 import openpyxl
 import pytest
 
-from gobrrr import agent, api, db, market, study, tools, uploads
+from gobrrr import agent, api, db, hypotheses, market, study, tools, uploads
 from tests.test_api import JSON, client, post  # noqa: F401 - `client` is a fixture
 
 CSV = b"""Date,Ticker,EPS Surprise %,select,2024 est
@@ -329,12 +329,60 @@ def test_reading_tomorrows_rows_of_an_upload_is_caught(market_data):
     assert not [note for note in plain["caveats"] if "file" in note]
 
 
-def test_an_upload_with_no_date_column_is_flagged_not_checked(market_data):
+def test_an_upload_with_no_date_column_cannot_grade_better_than_weak(market_data, monkeypatch):
     uploads.store("signal.csv", signal_file(market_data))
     uploads.set_date_column(db.connect(), "file1", None, "testing")
+    monkeypatch.setattr(study, "assess", lambda *_: ("supported", []))
     result = study.run(market.connect(), PEEKING, 1)
-    assert result["grade"] != "invalid"  # nothing to hide the future by
+    assert result["grade"] == "weak"  # nothing hides this table's future
     assert any("file1" in flag and "no date column" in flag for flag in result["flags"])
+    assert result["uploaded_tables"] == [{"name": "file1", "date_column": None}]
+    # With a date column the same computed grade stands, and the column in effect is recorded.
+    uploads.set_date_column(db.connect(), "file1", "known", "the day")
+    dated = study.run(market.connect(), LOOKING_BACK, 1)
+    assert dated["grade"] == "supported"
+    assert dated["uploaded_tables"] == [{"name": "file1", "date_column": "known"}]
+
+
+def test_a_study_knows_it_used_an_upload_however_the_table_is_spelled(market_data, var):
+    uploads.store("signal.csv", signal_file(market_data))
+    con = market.connect()
+    for spelling in ('"FILE1"', "File1 /* x */", "file1 AS f"):
+        result = study.run(con, LOOKING_BACK.replace("FROM file1", f"FROM {spelling}"), 1)
+        assert [t["name"] for t in result["uploaded_tables"]] == ["file1"], spelling
+        assert any("taken on trust" in note for note in result["caveats"])
+    # The file behind the table is not a way in.
+    path = uploads.table_path("file1")
+    for route in (f"read_parquet('{path}')", f"'{path}'", '"main".file1'):
+        with pytest.raises(study.StudyError, match="bare names"):
+            study.run(con, PEEKING.replace("JOIN file1 f", f"JOIN {route} f"), 1)
+
+
+def test_once_a_study_has_used_a_table_only_the_owner_changes_its_dates(market_data):
+    made = uploads.store(
+        "two.csv",
+        ("known,listed,score\n" + "\n".join(f"{d},2000-01-01,9" for d in market_data)).encode(),
+    )
+    assert made["tables"][0]["date_column"] == "known"
+    state = db.connect()
+    # Before any study the agent may correct the guess, and the change is logged.
+    tools.set_upload_date_column("file1", "listed", "trying another column")
+    tools.set_upload_date_column("file1", "known", "the release day")
+    hid = hypotheses.create(state, "T", "S", horizon=1, trigger_sql=LOOKING_BACK, origin="agent")
+    hypotheses.run_study(state, market.connect(), hid)
+    assert uploads.used_in_a_study(state, "file1")
+    # Now pointing it at a column of old dates would switch the look-ahead check off.
+    for column in ("listed", ""):
+        with pytest.raises(tools.ToolError, match="Only the owner can change it"):
+            tools.set_upload_date_column("file1", column, "it is better")
+    assert tools.set_upload_date_column("file1", "known", "no change")["date_column"] == "known"
+    assert uploads.set_date_column(state, "file1", "listed", "my call")["date_column"] == "listed"
+    log = db.rows(state, "SELECT old_value, new_value, author FROM upload_changes ORDER BY id")
+    assert [(r["old_value"], r["new_value"], r["author"]) for r in log] == [
+        ("known", "listed", "agent"),
+        ("listed", "known", "agent"),
+        ("known", "listed", "human"),
+    ]
 
 
 # ------------------------------------------------------------------------------ tools
@@ -376,6 +424,21 @@ def test_upload_over_the_api(client):  # noqa: F811
     assert (
         client.post("/api/uploads", json={"name": "s.csv", "data": encoded(CSV)}).status_code == 403
     )
+
+
+def test_the_owner_sets_a_date_column_over_the_api(client):  # noqa: F811
+    data = b"period,announced,v\n2024-01-01,2024-02-09,1\n"
+    post(client, "/api/uploads", {"name": "s.csv", "data": encoded(data)})
+    path = "/api/upload-tables/file1/date"
+    changed = post(client, path, {"column": "announced", "reason": "the release day"})
+    assert changed.status_code == 200 and changed.json()["date_column"] == "announced"
+    assert post(client, path, {"column": "", "reason": "static"}).json()["date_column"] is None
+    assert post(client, path, {"column": "v", "reason": "x"}).status_code == 400
+    assert post(client, path, {"column": "announced"}).status_code == 422
+    missing = "/api/upload-tables/prices/date"
+    assert post(client, missing, {"column": "date", "reason": "x"}).status_code == 400
+    authors = db.rows(db.connect(), "SELECT DISTINCT author FROM upload_changes")
+    assert authors == [{"author": "human"}]
 
 
 def test_only_the_upload_route_takes_a_large_body(client, monkeypatch):  # noqa: F811

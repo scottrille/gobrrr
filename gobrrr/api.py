@@ -152,6 +152,12 @@ class NewUpload(BaseModel):
     data: str = Field(min_length=1, max_length=MAX_UPLOAD_BODY_BYTES)
 
 
+class DateColumn(BaseModel):
+    # Empty means the table has no date column.
+    column: str = Field(default="", max_length=80)
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class StatusChange(BaseModel):
     status: str = Field(max_length=20)
     reason: str = Field(default="", max_length=2000)
@@ -607,6 +613,12 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
     @app.get(UPLOAD_PATH)
     def upload_list() -> dict[str, Any]:
         return {"uploads": uploads.listing(db.connect())}
+
+    @app.post("/api/upload-tables/{table}/date")
+    def upload_date(table: str, body: DateColumn) -> dict[str, Any]:
+        return uploads.set_date_column(
+            db.connect(), table[:80], body.column.strip() or None, body.reason, author="human"
+        )
 
     @app.post(UPLOAD_PATH)
     def upload_add(body: NewUpload) -> dict[str, Any]:

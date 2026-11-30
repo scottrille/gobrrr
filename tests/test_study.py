@@ -553,18 +553,53 @@ def test_look_ahead_through_recorded_events_is_caught(market_data):
     assert study.run(con, early, horizon=1)["grade"] == "invalid"
 
 
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "SELECT date, symbol FROM main.tradeable",
-        "SELECT date, symbol FROM memory.main.tradeable",
-        "SELECT date, symbol FROM query_table('tradeable')",
-        "SELECT * FROM query('SELECT date, symbol FROM tradeable')",
-    ],
-)
-def test_ways_around_the_look_ahead_check_are_refused(market_data, sql):
-    with pytest.raises(study.StudyError, match="bare names"):
-        study.trades_for(market.connect(), sql, horizon=1)
+def _around(var) -> list[str]:
+    """The same peeking query, reaching the price table by every route but its bare name."""
+    path = str(var.prices)
+    half = len(path) // 2
+    routes = [
+        "main.tradeable",
+        '"main".tradeable',
+        "main/**/.tradeable",
+        "memory.main.tradeable",
+        '"memory"."main".tradeable',
+        "query_table('tradeable')",
+        "query('SELECT * FROM tradeable')",
+        f"read_parquet('{path}')",
+        f"read_parquet('{path[:half]}' || '{path[half:]}')",
+        f"parquet_scan(['{path}'])",
+        f"'{path}'",
+        "(FROM duckdb_views() SELECT NULL AS date, NULL AS symbol, 1 AS close)",
+        "_signals",
+        "(SELECT NULL AS date, NULL AS symbol, 1 AS close FROM (SHOW TABLES))",
+        "(SELECT NULL AS date, NULL AS symbol, 1 AS close FROM (SUMMARIZE tradeable))",
+    ]
+    return [PEEKING.replace("FROM tradeable", f"FROM {route}") for route in routes]
+
+
+def test_ways_around_the_look_ahead_check_are_refused(market_data, var):
+    con = market.connect()
+    study.run(con, HONEST, horizon=1)  # leaves the working tables a query might reach for
+    for sql in _around(var):
+        with pytest.raises(study.StudyError, match="bare names"):
+            study.run(con, sql, horizon=1)
+
+
+def test_ordinary_queries_still_pass_the_table_check(market_data):
+    con = market.connect()
+    shapes = [
+        "WITH up AS (SELECT date, symbol FROM tradeable WHERE close > open) SELECT * FROM up",
+        "SELECT t.date, t.symbol FROM TRADEABLE t JOIN calendar c USING (date), "
+        "unnest([1]) AS u(n), range(1) AS r(k) WHERE c.i > 2",
+        'SELECT date, symbol FROM "tradeable" WHERE date IN (SELECT date FROM almanac)',
+        "SELECT date, 'AAA' AS symbol FROM generate_series(DATE '2024-01-02', DATE '2024-01-05', "
+        "INTERVAL 1 DAY) AS g(date)",
+        "SELECT date, symbol FROM tradeable WHERE symbol = 'main.prices read_parquet(x)'",
+    ]
+    for sql in shapes:
+        assert study.tables_read(con, sql) <= {"tradeable", "calendar", "almanac"}
+        study.trades_for(con, sql, horizon=1)
+    assert study.tables_read(con, shapes[1]) == {"tradeable", "calendar"}
 
 
 def test_holdout_is_fixed_at_the_first_study(market_data, var):

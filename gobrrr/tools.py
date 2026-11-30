@@ -290,10 +290,14 @@ def set_upload_date_column(table: str, column: str, reason: str) -> dict[str, An
     This is what the look-ahead check hides the future by, so choose the publication or
     announcement date, never the period a figure describes: quarterly earnings dated by
     quarter end would let a backtest trade on numbers weeks before they were released.
-    Pass an empty column for a table with no time dimension (a sector list, say); any study
-    using it is then flagged. A date column is guessed when a file is read; check the guess.
+    Pass an empty column for a table with no time dimension (a sector list, say); a study
+    using it is flagged and cannot grade better than weak. A date column is guessed when a
+    file is read: check the guess before the first study. After a study has used the table
+    only the owner can change it, so if it is wrong then, tell them.
     """
-    return uploads.set_date_column(db.connect(), table, column.strip() or None, reason)
+    return uploads.set_date_column(
+        db.connect(), table, column.strip() or None, reason, author="agent"
+    )
 
 
 # ------------------------------------------------------------------------ hypotheses

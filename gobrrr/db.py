@@ -252,6 +252,18 @@ MIGRATIONS = [
         date_note TEXT
     );
 
+    -- Every change to a table's date column: it decides what a backtest may see.
+    CREATE TABLE upload_changes (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        old_value TEXT,
+        new_value TEXT,
+        note TEXT NOT NULL,
+        -- human | agent
+        author TEXT NOT NULL
+    );
+
     -- Upload ids attached to a chat message, as a JSON array.
     ALTER TABLE messages ADD COLUMN uploads TEXT NOT NULL DEFAULT '[]';
     """,

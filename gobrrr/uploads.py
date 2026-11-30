@@ -303,7 +303,9 @@ def _sheets(data: bytes) -> list[tuple[str, list[list[str]]]]:
         if sum(info.file_size for info in archive.infolist()) > MAX_UNPACKED_BYTES:
             raise UploadError("the workbook unpacks to more than this system will read")
     try:
-        book = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        book = openpyxl.load_workbook(
+            io.BytesIO(data), read_only=True, data_only=True, keep_links=False
+        )
     except Exception as exc:
         raise UploadError(f"the workbook could not be opened ({type(exc).__name__})") from None
     sheets: list[tuple[str, list[list[str]]]] = []
@@ -537,25 +539,55 @@ def read_text(
     }
 
 
+def used_in_a_study(con: sqlite3.Connection, table: str) -> bool:
+    """Whether any recorded study read this table."""
+    return bool(
+        con.execute(
+            "SELECT 1 FROM studies s, json_each(s.result, '$.uploaded_tables') t "
+            "WHERE json_extract(t.value, '$.name') = ? LIMIT 1",
+            (table,),
+        ).fetchone()
+    )
+
+
 def set_date_column(
-    con: sqlite3.Connection, table: str, column: str | None, note: str
+    con: sqlite3.Connection, table: str, column: str | None, note: str, author: str = "human"
 ) -> dict[str, Any]:
-    """Say which column of a table tells when each row became known, or that none does."""
+    """Say which column of a table tells when each row became known, or that none does.
+
+    This column is what the look-ahead check hides the future by, so changing it changes
+    what a backtest is allowed to see. Every change is logged. Once a study has used the
+    table, only the owner may change it: the agent's results must not depend on a switch
+    the agent holds.
+    """
     found = _tables(con, "WHERE name = ?", table)
     if not found:
         raise UploadError(f"no uploaded table {table!r}")
+    if author not in ("human", "agent"):
+        raise UploadError("author must be human or agent")
     if not note.strip():
         raise UploadError("say why this column is when each row became known")
+    before = found[0]["date_column"]
+    if column == before:
+        return found[0]
+    if author == "agent" and used_in_a_study(con, table):
+        raise UploadError(
+            f"a study has already used {table} with its date column as "
+            f"{before or 'none'}. Only the owner can change it now, on the Agent page. "
+            "Tell them which column you think is right and why"
+        )
     if column is not None:
         if column not in [c["name"] for c in found[0]["columns"]]:
             raise UploadError(f"{table} has no column {column!r}")
         duck = duckdb.connect()
         try:
             total, bad = duck.execute(
-                f"SELECT count({column}), count(*) FILTER (WHERE {column} IS NOT NULL AND "
-                f"TRY_CAST({column} AS DATE) IS NULL) FROM read_parquet(?)",
+                f'SELECT count("{column}"), count(*) FILTER (WHERE "{column}" IS NOT NULL '
+                f'AND TRY_CAST("{column}" AS DATE) IS NULL) FROM read_parquet(?)',
                 [str(table_path(table))],
             ).fetchall()[0]
+        except duckdb.Error:
+            raise UploadError(f"{table} could not be read") from None
         finally:
             duck.close()
         if not total or bad:
@@ -568,9 +600,9 @@ def set_date_column(
         "UPDATE upload_tables SET date_column = ?, date_note = ? WHERE name = ?",
         (column, note.strip()[:500], table),
     )
+    con.execute(
+        "INSERT INTO upload_changes (at, table_name, old_value, new_value, note, author) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (db.now(), table, before, column, note.strip()[:500], author),
+    )
     return _tables(con, "WHERE name = ?", table)[0]
-
-
-def referenced(sql: str, known: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The uploaded tables a query names."""
-    return [table for table in known if re.search(rf"\b{re.escape(table['name'])}\b", sql, re.I)]

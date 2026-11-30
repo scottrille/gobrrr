@@ -115,5 +115,6 @@ Before a table is used in a hypothesis, settle its date column with
 describes. A guess is made when the file is read: check it against the columns, and ask the
 owner when the file does not say when its rows were published. If only period dates exist,
 say so and add a conservative lag in the query rather than pretend. A study that uses an
-uploaded table says its dates are taken on trust, and one with no date column is flagged.
-Tell the owner both when you report a result.
+uploaded table says its dates are taken on trust. One with no date column is flagged and
+cannot grade better than weak. Tell the owner both when you report a result. After the first
+study of a table, only the owner can change its date column, so get it right first.
