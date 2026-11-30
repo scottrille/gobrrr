@@ -21,8 +21,8 @@ compute or restate the result.
 
 from __future__ import annotations
 
+import json
 import math
-import re
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass
@@ -53,8 +53,9 @@ _DATED_TABLES = {
     "events": "known_date",
     "event_symbols": "known_date",
 }
-# A schema-qualified name or a query-by-string function would reach past the hidden data.
-_BYPASS = re.compile(r"\b(main|memory|temp|system|pg_catalog)\s*\.|\bquery(_table)?\s*\(", re.I)
+# Table functions a signal query may call. Every other one reads something by name or by
+# path (read_parquet, query, duckdb_views...), which is a way around the hidden data.
+_TABLE_FUNCTIONS = frozenset({"unnest", "range", "generate_series"})
 
 CAVEATS = [
     "Returns are measured over SPY for the same sessions. A trade in SPY itself is measured "
@@ -117,6 +118,69 @@ def benchmark_drift(con: duckdb.DuckDBPyConnection, horizon: int, entry: str) ->
     return float(row[0]) if row and row[0] is not None else 0.0
 
 
+def tables_read(con: duckdb.DuckDBPyConnection, sql: str) -> set[str]:
+    """The tables a signal query reads, refusing any reference the look-ahead check cannot hide.
+
+    The check hides the future by redefining each dated table under its own bare name. So a
+    query may name a table only that way: no schema or catalog, no file path, and no table
+    function that fetches by name or path. This is decided on the parsed statement, not its
+    text, so quoting, comments and string concatenation make no difference.
+    """
+    try:
+        parsed = json.loads(con.execute("SELECT json_serialize_sql(?)", [sql]).fetchall()[0][0])
+    except duckdb.Error as exc:
+        raise StudyError(f"signal query failed: {exc}") from None
+    if parsed.get("error"):
+        raise StudyError(f"signal query failed: {parsed.get('error_message', 'not valid SQL')}")
+    named: set[str] = set()
+    defined: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        kind = node.get("type")
+        if kind == "BASE_TABLE":
+            if node.get("schema_name") or node.get("catalog_name"):
+                raise StudyError(_BARE_NAMES)
+            named.add(str(node.get("table_name", "")).lower())
+        elif kind == "TABLE_FUNCTION":
+            function = node.get("function") or {}
+            if str(function.get("function_name", "")).lower() not in _TABLE_FUNCTIONS:
+                raise StudyError(_BARE_NAMES)
+        elif kind == "SHOW_REF":
+            raise StudyError(_BARE_NAMES)
+        for entry in (node.get("cte_map") or {}).get("map") or []:
+            defined.add(str(entry.get("key", "")).lower())
+        for value in node.values():
+            walk(value)
+
+    walk(parsed)
+    known = {
+        str(row[0]).lower()
+        for row in con.execute(
+            "SELECT table_name FROM duckdb_tables() WHERE NOT internal UNION ALL "
+            "SELECT view_name FROM duckdb_views() WHERE NOT internal"
+        ).fetchall()
+    }
+    # Names starting with an underscore are this module's own working tables.
+    known = {name for name in known if not name.startswith("_")}
+    unknown = sorted(named - known - defined)
+    if unknown:
+        raise StudyError(f"signal query failed: no table named {unknown[0]!r}. {_BARE_NAMES_HINT}")
+    return named & known
+
+
+_BARE_NAMES_HINT = (
+    "Refer to tables by their bare names: no schema prefix, no file path, and no table "
+    "function other than unnest, range and generate_series"
+)
+_BARE_NAMES = f"signal query failed: {_BARE_NAMES_HINT[0].lower()}{_BARE_NAMES_HINT[1:]}"
+
+
 def trades_for(
     con: duckdb.DuckDBPyConnection, sql: str, horizon: int, entry: str = "next_open"
 ) -> tuple[list[Trade], int]:
@@ -131,15 +195,14 @@ def trades_for(
         raise StudyError(f"horizon must be between 1 and {MAX_HORIZON} trading days")
     if not sql.strip():
         raise StudyError("the signal query is empty")
-    if _BYPASS.search(sql):
-        raise StudyError(
-            "signal query failed: refer to tables by their bare names (no schema prefix, "
-            "no query() or query_table())"
-        )
     try:
         # One parsed SELECT only. Without this a query could close the wrapping parenthesis
         # itself and run further statements, such as replacing the price views.
         sql = market.single_select(sql)
+    except market.QueryError as exc:
+        raise StudyError(f"signal query failed: {exc}") from None
+    tables_read(con, sql)
+    try:
         columns = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM (\n{sql}\n)").fetchall()]
     except (duckdb.Error, market.QueryError) as exc:
         raise StudyError(f"signal query failed: {exc}") from None

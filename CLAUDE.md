@@ -47,6 +47,11 @@ A hypothesis that looks good on history has proved very little. These rules are 
   because a hundred stocks reacting to one headline is one event, not a hundred.
 - **The grade is computed, not argued.** `study.assess` decides supported, weak or
   unsupported. The agent reports that grade and may not substitute its own reading.
+- **A signal query names tables by their bare names only.** The look-ahead check hides the
+  future by redefining each dated table under its own name, so `study.tables_read` refuses
+  any other route to the data: a schema or catalog prefix, a file path, or a table function
+  that fetches by name. It reads the parsed statement, not the text, because a text check
+  was passed by `"main".prices`.
 - **A query that reads the future is graded invalid.** `study.lookahead_dates` re-runs the
   signal query on a sample of dates with later data hidden and compares. It is a spot check,
   not a proof: it can miss a query that peeks on a few dates only.
