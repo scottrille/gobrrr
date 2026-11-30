@@ -224,6 +224,49 @@ MIGRATIONS = [
     );
     CREATE INDEX job_log_job ON job_log (job, id);
     """,
+    """
+    -- Files the owner handed to the agent. The file itself is kept under its hash.
+    CREATE TABLE uploads (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        sha256 TEXT NOT NULL UNIQUE,
+        size INTEGER NOT NULL,
+        -- csv | xlsx | pdf | text | binary
+        kind TEXT NOT NULL,
+        text_chars INTEGER NOT NULL DEFAULT 0,
+        -- why it could not be read, if it could not
+        problem TEXT,
+        created_at TEXT NOT NULL
+    );
+
+    -- A table made from an upload: a CSV, or one sheet of a workbook.
+    CREATE TABLE upload_tables (
+        id INTEGER PRIMARY KEY,
+        upload_id INTEGER NOT NULL REFERENCES uploads(id),
+        name TEXT NOT NULL UNIQUE,
+        sheet TEXT NOT NULL DEFAULT '',
+        columns TEXT NOT NULL,
+        row_count INTEGER NOT NULL,
+        -- the column that says when each row became known; NULL if none does
+        date_column TEXT,
+        date_note TEXT
+    );
+
+    -- Every change to a table's date column: it decides what a backtest may see.
+    CREATE TABLE upload_changes (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        old_value TEXT,
+        new_value TEXT,
+        note TEXT NOT NULL,
+        -- human | agent
+        author TEXT NOT NULL
+    );
+
+    -- Upload ids attached to a chat message, as a JSON array.
+    ALTER TABLE messages ADD COLUMN uploads TEXT NOT NULL DEFAULT '[]';
+    """,
 ]
 
 
@@ -288,7 +331,7 @@ def rows(con: sqlite3.Connection, sql: str, *params: Any) -> list[dict[str, Any]
     return [decode(row) for row in con.execute(sql, params).fetchall()]
 
 
-JSON_COLUMNS = {"config", "symbols", "data", "result", "event_ids"}
+JSON_COLUMNS = {"config", "symbols", "data", "result", "event_ids", "uploads"}
 
 
 def decode(row: sqlite3.Row) -> dict[str, Any]:

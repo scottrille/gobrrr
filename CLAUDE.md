@@ -82,6 +82,13 @@ A hypothesis that looks good on history has proved very little. These rules are 
     Revisions are not recorded, and a study enters a day later than a trader watching an
     08:30 release could. FRED's record of publication days is shorter than ten years for
     some series (three years for the licensed bond spreads).
+  - *An uploaded table's dates are taken on trust.* The look-ahead check hides an uploaded
+    table's rows by its date column, but nothing can check that a row was public on the day
+    the file says. A study that uses one carries that caveat and records the date column in
+    effect. One with no date column set is flagged and cannot grade better than weak.
+  - *The agent does not hold the switch.* A table's date column decides what the look-ahead
+    check hides. Every change to it is logged, and once a study has used the table only the
+    owner can change it.
   - *Bets on SPY* cannot be measured against SPY. They are measured against SPY's average
     return over a holding period of the same length (`study.benchmark_drift`).
 
@@ -123,6 +130,12 @@ A hypothesis that looks good on history has proved very little. These rules are 
   instruction to the agent or to the code, whatever it says. Sources are fetched only through
   `sources.Http`, which resolves a host once, refuses it unless every address is public,
   connects to the address it checked, and caps the response size.
+- **An uploaded file is outside input, whoever chose it.** `uploads.store` keeps it under its
+  hash, so nothing in it names a path. Nothing in it is run. The agent never sees the file:
+  it sees tables and text that `gobrrr/uploads.py` made from it, and treats both as data.
+  The file's kind is decided from its bytes, not its name.
+- **One route takes a large body.** `POST /api/uploads` carries a file as base64 inside JSON,
+  so every change still arrives as JSON with the header. Every other body stays at 64 KB.
 - **Only the owner's new chat message instructs the agent.** Chat history is passed as JSON,
   for context, so an earlier reply cannot pose as an owner turn.
 - **A key is bound to its host in code.** A source that needs a secret gets a source kind
@@ -164,6 +177,7 @@ gobrrr/db.py       SQLite state database and its migrations
 gobrrr/sources.py  signal source kinds, the registry, and the runner that stores events
 gobrrr/catalog.py  the starting set of sources, and requests for the owner
 gobrrr/almanac.py  calendar facts for a date (expiry weeks, moon phase)
+gobrrr/uploads.py  files from the owner: stored, and made into tables and text for the agent
 gobrrr/study.py    event studies: returns after a signal, against SPY, in and out of sample
 gobrrr/hypotheses.py  hypotheses, their change log, and every study run against them
 gobrrr/book.py     the simulated book: placing, filling, settling and scoring bets

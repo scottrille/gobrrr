@@ -26,6 +26,7 @@ Views and tables:
     almanac        one row of calendar facts per trading day (see gobrrr/almanac.py)
     events         id, source, occurred_at (UTC), known_date, title, body, url, symbols, data
     event_symbols  event_id, source, known_date, symbol        (events unnested by symbol)
+    file<N>...     tables made from files the owner uploaded (see gobrrr/uploads.py)
 
 `known_date` is the date to hand to a study: entering at the next open after it never
 trades on something that was not yet public. An event before the 09:30 New York open is
@@ -42,7 +43,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import pyarrow as pa
 
-from gobrrr import almanac, db
+from gobrrr import almanac, db, uploads
 from gobrrr.config import INDEX_EXCHANGE, US_EXCHANGES, paths
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -169,6 +170,12 @@ def connect(state: bool = True) -> duckdb.DuckDBPyConnection:
     if state:
         _load_events(con)
         _load_almanac(con)
+        # Tables made from the owner's uploads. Names and paths come from our own code.
+        for table in uploads.tables():
+            path = uploads.table_path(table["name"])
+            quoted = str(path).replace("'", "''")
+            con.execute(f"CREATE VIEW {table['name']} AS SELECT * FROM read_parquet('{quoted}')")
+            files[table["name"]] = path
 
     # Sandbox. Order matters: the allow-list must be set before external access is cut off.
     allowed = ", ".join("'" + str(path).replace("'", "''") + "'" for path in files.values())

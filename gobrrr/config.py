@@ -60,6 +60,11 @@ class Paths:
         return self.var / "gaps.parquet"
 
     @property
+    def uploads(self) -> Path:
+        """Files the owner handed to the agent, and the tables and text made from them."""
+        return self.var / "uploads"
+
+    @property
     def build_info(self) -> Path:
         return self.var / "build.json"
 
