@@ -205,11 +205,34 @@ export interface SignalEvent {
   symbols: string[];
 }
 
+export interface UploadTable {
+  name: string;
+  sheet: string;
+  columns: Array<{ name: string; type: string }>;
+  row_count: number;
+  date_column: string | null;
+  date_note: string | null;
+}
+
+/** A file the owner handed to the agent, and what was made of it. */
+export interface Upload {
+  id: number;
+  name: string;
+  size: number;
+  kind: "csv" | "xlsx" | "pdf" | "text" | "binary";
+  text_chars: number;
+  problem: string | null;
+  created_at: string;
+  tables: UploadTable[];
+  duplicate?: boolean;
+}
+
 export interface Message {
   id: number;
   at: string;
   role: "human" | "agent";
   text: string;
+  files: Upload[];
 }
 
 export interface AgentView extends AgentState {
@@ -267,4 +290,26 @@ export async function post<T>(path: string, body: unknown = {}): Promise<T> {
       body: JSON.stringify(body),
     }),
   );
+}
+
+/** The server's limit on one file. Checked here first so a large file fails at once. */
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+function asBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`${file.name} could not be read from this device.`));
+    reader.onload = () => {
+      const url = String(reader.result);
+      resolve(url.slice(url.indexOf(",") + 1));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+/** Send one file. It travels as base64 inside JSON, like every other change. */
+export async function uploadFile(file: File): Promise<Upload> {
+  if (file.size === 0) throw new Error(`${file.name} is empty.`);
+  if (file.size > MAX_UPLOAD_BYTES) throw new Error(`${file.name} is over 25 MB.`);
+  return post<Upload>("/api/uploads", { name: file.name, data: await asBase64(file) });
 }

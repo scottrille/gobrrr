@@ -18,6 +18,29 @@ export function count(value: number, singular: string, plural = `${singular}s`):
   return `${value.toLocaleString("en-US")} ${value === 1 ? singular : plural}`;
 }
 
+/** "840 bytes", "12 KB", "3.4 MB". */
+export function fileSize(bytes: number): string {
+  if (bytes < 1024) return count(bytes, "byte");
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** One line saying what an uploaded file became for the agent. */
+export function fileSummary(file: {
+  problem: string | null;
+  text_chars: number;
+  tables: Array<{ name: string; row_count: number; columns: unknown[] }>;
+}): string {
+  if (file.problem) return `Kept, but the agent cannot read it: ${file.problem}.`;
+  const [first] = file.tables;
+  if (first && file.tables.length === 1) {
+    return `Table ${first.name}: ${count(first.row_count, "row")}, ${count(first.columns.length, "column")}`;
+  }
+  if (first) return `${file.tables.length} tables: ${file.tables.map((t) => t.name).join(", ")}`;
+  if (file.text_chars > 0) return `Text the agent can read, ${count(file.text_chars, "character")}`;
+  return "Kept";
+}
+
 /** "3 min ago", "yesterday", or a date for anything older than a week. */
 export function ago(iso: string | null | undefined, now: Date = new Date()): string {
   if (!iso) return "never";
