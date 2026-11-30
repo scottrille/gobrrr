@@ -30,6 +30,9 @@ Built so far:
   Claude subscription. It works only through a fixed set of typed tools (sources, events,
   SQL, hypotheses, studies, bets, requests to you, a journal) plus web search and fetch. It
   has no shell and no file access. Its instructions are in `agent/PLAYBOOK.md`.
+- **Your files.** Any file can be uploaded for the agent. A CSV or an Excel sheet becomes a
+  table that hypotheses can query; a PDF or text file becomes text it can read. The agent
+  never touches the file itself.
 
 - **The scheduler.** `brrr run` fetches sources as they come due, refreshes prices and
   settles the book at set New York times on weekdays, and runs agent cycles if you turn them

@@ -16,6 +16,8 @@ anything unexpected is logged and reported as a fixed message.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import threading
@@ -29,12 +31,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from gobrrr import agent, book, db, hypotheses, market, settings, sources, study
+from gobrrr import agent, book, db, hypotheses, market, settings, sources, study, uploads
 from gobrrr.config import ROOT
 
 log = logging.getLogger("gobrrr.api")
 
 MAX_BODY_BYTES = 64 * 1024
+# A file travels as base64 inside JSON, so every change still arrives as JSON. Base64 is
+# four bytes for every three; the rest is room for the name and the JSON around it.
+UPLOAD_PATH = "/api/uploads"
+MAX_UPLOAD_BODY_BYTES = uploads.MAX_FILE_BYTES * 4 // 3 + 4096
 MUTATION_HEADER = "x-gobrrr"
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "[::1]")
 WEB_DIST = ROOT / "web" / "dist"
@@ -49,6 +55,7 @@ DOMAIN_ERRORS = (
     sources.SourceError,
     market.QueryError,
     agent.AgentError,
+    uploads.UploadError,
     ValueError,
 )
 
@@ -78,8 +85,10 @@ class Guard:
                 await _reject(send, 415, "send JSON")
                 return
             length = headers.get("content-length", "")
-            if not length.isdigit() or int(length) > MAX_BODY_BYTES:
-                await _reject(send, 413, f"body must be at most {MAX_BODY_BYTES} bytes")
+            # One route takes a file. Every other body stays small.
+            cap = MAX_UPLOAD_BODY_BYTES if scope["path"] == UPLOAD_PATH else MAX_BODY_BYTES
+            if not length.isdigit() or int(length) > cap:
+                await _reject(send, 413, f"body must be at most {cap} bytes")
                 return
         elif scope["method"] == "OPTIONS":
             # No CORS: a preflight is answered without any permission headers.
@@ -130,6 +139,17 @@ async def _reject(send: Send, status: int, message: str) -> None:
 
 class Text(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
+
+
+class ChatMessage(BaseModel):
+    text: str = Field(default="", max_length=8000)
+    uploads: list[int] = Field(default_factory=list, max_length=10)
+
+
+class NewUpload(BaseModel):
+    name: str = Field(min_length=1, max_length=400)
+    # The file's bytes, base64 encoded.
+    data: str = Field(min_length=1, max_length=MAX_UPLOAD_BODY_BYTES)
 
 
 class StatusChange(BaseModel):
@@ -543,11 +563,14 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
         state = db.connect()
         return {
             **_agent_state(state),
-            "messages": db.rows(
+            "messages": _with_files(
                 state,
-                "SELECT * FROM (SELECT * FROM messages WHERE id > ? ORDER BY id DESC LIMIT 200) "
-                "ORDER BY id",
-                max(0, min(after, 2**62)),
+                db.rows(
+                    state,
+                    "SELECT * FROM (SELECT * FROM messages WHERE id > ? ORDER BY id DESC "
+                    "LIMIT 200) ORDER BY id",
+                    max(0, min(after, 2**62)),
+                ),
             ),
             "runs": db.rows(
                 state,
@@ -563,11 +586,35 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
             raise agent.AgentError("the agent is busy with another run; try again when it is done")
 
     @app.post("/api/agent/chat")
-    def agent_chat(body: Text) -> dict[str, Any]:
-        _busy(db.connect())
+    def agent_chat(body: ChatMessage) -> dict[str, Any]:
+        state = db.connect()
+        _busy(state)
+        attached = [_id(upload_id) for upload_id in body.uploads]
+        for upload_id in attached:
+            uploads.detail(state, upload_id)  # refuse an id that does not exist
+        if not body.text.strip() and not attached:
+            raise agent.AgentError("the message is empty")
         ACTIVITY.clear()
-        spawn(lambda: _quietly(lambda: agent.chat(body.text, on_event=_note_activity)))
+        spawn(
+            lambda: _quietly(
+                lambda: agent.chat(body.text, on_event=_note_activity, attached=attached)
+            )
+        )
         return {"started": True}
+
+    # ------------------------------------------------------------------ uploads
+
+    @app.get(UPLOAD_PATH)
+    def upload_list() -> dict[str, Any]:
+        return {"uploads": uploads.listing(db.connect())}
+
+    @app.post(UPLOAD_PATH)
+    def upload_add(body: NewUpload) -> dict[str, Any]:
+        try:
+            data = base64.b64decode(body.data, validate=True)
+        except (binascii.Error, ValueError):
+            raise uploads.UploadError("the file did not arrive intact; try again") from None
+        return uploads.store(body.name, data)
 
     @app.post("/api/agent/cycle")
     def agent_cycle() -> dict[str, Any]:
@@ -595,6 +642,19 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
 
 # What the agent is doing right now, for the UI to show while a run is in progress. Kept in
 # memory: it is a live view, and the full transcript of every run is on disk.
+def _with_files(state: Any, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace each message's upload ids with what the UI shows for them."""
+    for message in messages:
+        files = []
+        for upload_id in message.pop("uploads", None) or []:
+            try:
+                files.append(uploads.detail(state, int(upload_id)))
+            except (uploads.UploadError, TypeError, ValueError):
+                continue
+        message["files"] = files
+    return messages
+
+
 ACTIVITY: list[dict[str, Any]] = []
 MAX_ACTIVITY = 60
 

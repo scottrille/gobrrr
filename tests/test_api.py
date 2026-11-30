@@ -315,7 +315,7 @@ def test_chat_and_cycle_run_the_agent(client, fake_claude):
     assert [a["text"] for a in view["activity"]] == ["status", "thinking", "WebSearch"]
     assert view["runs"][0]["status"] == "ok" and view["running"] is None
     assert client.get("/api/agent", params={"after": 1}).json()["messages"][0]["role"] == "agent"
-    assert post(client, "/api/agent/chat", {"text": ""}).status_code == 422
+    assert post(client, "/api/agent/chat", {"text": " "}).status_code == 400
     assert post(client, "/api/agent/cycle").json() == {"started": True}
     assert [r["kind"] for r in client.get("/api/agent").json()["runs"]] == ["cycle", "chat"]
 

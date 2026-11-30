@@ -31,7 +31,7 @@ from typing import Any
 
 import duckdb
 
-from gobrrr import market
+from gobrrr import market, uploads
 from gobrrr.config import BENCHMARK
 
 ENTRIES = ("next_open", "close")
@@ -53,6 +53,22 @@ _DATED_TABLES = {
     "events": "known_date",
     "event_symbols": "known_date",
 }
+
+
+def dated_tables(con: duckdb.DuckDBPyConnection) -> dict[str, str]:
+    """Every table to hide the future of, with the SQL for each row's known date.
+
+    The built-in tables, plus each uploaded table that has a date column and is present in
+    this connection.
+    """
+    present = {r[0] for r in con.execute("SELECT view_name FROM duckdb_views()").fetchall()}
+    dated = dict(_DATED_TABLES)
+    for table in uploads.tables():
+        if table["date_column"] and table["name"] in present:
+            dated[table["name"]] = f"CAST({table['date_column']} AS DATE)"
+    return dated
+
+
 # A schema-qualified name or a query-by-string function would reach past the hidden data.
 _BYPASS = re.compile(r"\b(main|memory|temp|system|pg_catalog)\s*\.|\bquery(_table)?\s*\(", re.I)
 
@@ -273,10 +289,11 @@ def lookahead_dates(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[list[date
     columns = {r[0].lower() for r in con.execute(f"DESCRIBE SELECT * FROM (\n{sql}\n)").fetchall()}
     side = "lower(CAST(side AS VARCHAR))" if "side" in columns else "'long'"
     changed = []
+    dated = dated_tables(con)
     for day in sample:
         hidden = ", ".join(
             f"{table} AS (SELECT * FROM main.{table} WHERE {column} <= DATE '{day}')"
-            for table, column in _DATED_TABLES.items()
+            for table, column in dated.items()
         )
         try:
             seen = con.execute(
@@ -393,6 +410,19 @@ def run(
         flags.append(
             f"{extreme} trades moved more than {EXTREME_RETURN:.0%}: check for unadjusted splits"
         )
+    caveats = list(CAVEATS)
+    for table in uploads.referenced(sql, uploads.tables()):
+        if table["date_column"]:
+            caveats.append(
+                f"Uses the uploaded table {table['name']}, taking {table['date_column']} as "
+                "the day each row became known. That is taken on trust: nothing here can "
+                "check when the file's rows were really public."
+            )
+        else:
+            flags.append(
+                f"uses the uploaded table {table['name']}, which has no date column set, so "
+                "nothing stops this query reading rows that were not yet known"
+            )
     by_year: dict[int, list[Trade]] = defaultdict(list)
     for trade in trades:
         by_year[trade.entry_date.year].append(trade)
@@ -404,7 +434,7 @@ def run(
         "trades_left_out_for_gaps": left_out,
         "grade": grade,
         "flags": flags,
-        "caveats": CAVEATS,
+        "caveats": caveats,
         "all": summarize(trades),
         "in_sample": summary_in,
         "out_of_sample": summary_out,
