@@ -889,8 +889,74 @@ details summary {
   padding: 0.9rem 1.2rem 1.2rem;
   border-top: 1px solid var(--line);
 }
-.dock-form .primary {
-  justify-self: stretch;
+.dock-actions {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.5rem;
+}
+.dock.dropping {
+  outline: 2px dashed var(--agent);
+  outline-offset: -6px;
+}
+.drop-note {
+  margin: 0;
+  color: var(--agent);
+  font-weight: 500;
+}
+
+.file-table {
+  display: block;
+}
+.file-table + .file-table {
+  margin-top: 0.4rem;
+}
+.file-table select {
+  width: auto;
+  max-width: 100%;
+}
+.files-note {
+  max-width: 68ch;
+  margin: 0 0 0.6rem;
+}
+
+/* A file, and the one line saying what it became. Used in the log and in the tray. */
+.files {
+  list-style: none;
+  margin: 0.15rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+.file {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--ink);
+  border-radius: 0 4px 4px 0;
+  background: var(--surface);
+}
+.file-name {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.file-what {
+  grid-column: 1;
+  font-size: 0.9rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.file button {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+}
+.file-unread {
+  border-left-color: var(--loss);
+}
+.file-unread .file-what {
+  color: var(--loss);
 }
 
 @media (prefers-reduced-motion: reduce) {

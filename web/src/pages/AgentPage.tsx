@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { post, type AgentView, type Setting } from "../api";
+import { post, type AgentView, type Setting, type Upload, type UploadTable } from "../api";
 import { Empty, Failure, Section, StatusTag } from "../components";
-import { ago, clock } from "../format";
+import { ago, clock, count, fileSize } from "../format";
 import { useAction, useLoad } from "../hooks";
 
 const LABELS: Record<string, { label: string; help: string }> = {
@@ -71,9 +71,45 @@ function SettingRow({ setting, onSaved }: { setting: Setting; onSaved: () => voi
   );
 }
 
+/** Which column says when a row became public. The owner's call: it decides what a backtest
+ * may see, so the agent cannot change it once a study has used the table. */
+function DateColumn({ table, onSaved }: { table: UploadTable; onSaved: () => void }) {
+  const save = useAction();
+  return (
+    <span className="file-table">
+      <select
+        aria-label={`Column that dates the rows of ${table.name}`}
+        value={table.date_column ?? ""}
+        disabled={save.busy}
+        onChange={(event) => {
+          const column = event.target.value;
+          const reason = window.prompt(
+            column
+              ? `Why is "${column}" the day each row of ${table.name} became public?`
+              : `Why does ${table.name} have no date? Studies that use it cannot grade better than weak.`,
+          );
+          if (reason?.trim()) {
+            save.run(() => post(`/api/upload-tables/${table.name}/date`, { column, reason }), onSaved);
+          }
+        }}
+      >
+        <option value="">no date column</option>
+        {table.columns.map((column) => (
+          <option key={column.name} value={column.name}>
+            {column.name}
+          </option>
+        ))}
+      </select>
+      {table.date_note && <small>{table.date_note}</small>}
+      <Failure message={save.failure} />
+    </span>
+  );
+}
+
 export function AgentPage() {
   const view = useLoad<AgentView>("/api/agent", 5);
   const settings = useLoad<{ settings: Setting[] }>("/api/settings", 60);
+  const files = useLoad<{ uploads: Upload[] }>("/api/uploads", 20);
   const start = useAction();
   const data = view.data;
 
@@ -108,6 +144,63 @@ export function AgentPage() {
               </li>
             ))}
           </ul>
+        )}
+      </Section>
+
+      <Section title="Your files">
+        <Failure message={files.error} />
+        <p className="quiet files-note">
+          A backtest may only use a row from the day in its date column onwards. Pick the day a
+          row became public, not the period it describes.
+        </p>
+        {files.data && files.data.uploads.length === 0 ? (
+          <Empty>
+            None yet. Attach a file to a message and it appears here, with the table name the
+            agent uses for it.
+          </Empty>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">File</th>
+                  <th scope="col">What the agent can use</th>
+                  <th scope="col">Rows dated by</th>
+                  <th scope="col">Added</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(files.data?.uploads ?? []).map((file) => (
+                  <tr key={file.id}>
+                    <th scope="row">
+                      {file.name}
+                      <small>{fileSize(file.size)}</small>
+                    </th>
+                    <td>
+                      {file.problem ? (
+                        <span className="loss">Nothing: {file.problem}</span>
+                      ) : file.tables.length > 0 ? (
+                        file.tables.map((table) => (
+                          <span key={table.name} className="file-table">
+                            <code>{table.name}</code> {count(table.row_count, "row")},{" "}
+                            {count(table.columns.length, "column")}
+                          </span>
+                        ))
+                      ) : (
+                        `Text, ${count(file.text_chars, "character")}`
+                      )}
+                    </td>
+                    <td>
+                      {file.tables.map((table) => (
+                        <DateColumn key={table.name} table={table} onSaved={files.refresh} />
+                      ))}
+                    </td>
+                    <td>{ago(file.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </Section>
 

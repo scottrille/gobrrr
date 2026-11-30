@@ -5,6 +5,8 @@ import {
   count,
   dollars,
   evidenceScale,
+  fileSize,
+  fileSummary,
   linePoints,
   percent,
   safeUrl,
@@ -90,5 +92,40 @@ describe("linePoints", () => {
 describe("tone", () => {
   it("names the direction", () => {
     expect([tone(1), tone(-1), tone(0), tone(null)]).toEqual(["gain", "loss", "flat", "flat"]);
+  });
+});
+
+describe("uploaded files", () => {
+  const table = (name: string, rows: number, columns: number) => ({
+    name,
+    row_count: rows,
+    columns: Array.from({ length: columns }),
+  });
+
+  it("sizes read in the largest unit that fits", () => {
+    expect(fileSize(1)).toBe("1 byte");
+    expect(fileSize(840)).toBe("840 bytes");
+    expect(fileSize(12_300)).toBe("12 KB");
+    expect(fileSize(3_565_158)).toBe("3.4 MB");
+  });
+
+  it("says what a file became, and a problem before anything else", () => {
+    const none = { problem: null, text_chars: 0, tables: [] };
+    expect(fileSummary({ ...none, tables: [table("file3", 1204, 6)] })).toBe(
+      "Table file3: 1,204 rows, 6 columns",
+    );
+    expect(fileSummary({ ...none, tables: [table("file3", 1, 1)] })).toBe(
+      "Table file3: 1 row, 1 column",
+    );
+    expect(fileSummary({ ...none, tables: [table("file4_a", 2, 2), table("file4_b", 3, 3)] })).toBe(
+      "2 tables: file4_a, file4_b",
+    );
+    expect(fileSummary({ ...none, text_chars: 14200 })).toBe(
+      "Text the agent can read, 14,200 characters",
+    );
+    expect(fileSummary(none)).toBe("Kept");
+    expect(fileSummary({ problem: "it is not text", text_chars: 9, tables: [table("x", 1, 1)] })).toBe(
+      "Kept, but the agent cannot read it: it is not text.",
+    );
   });
 });

@@ -32,7 +32,9 @@ Built so far:
   has no shell and no file access. Its instructions are in `agent/PLAYBOOK.md`.
 - **Your files.** Any file can be uploaded for the agent. A CSV or an Excel sheet becomes a
   table that hypotheses can query; a PDF or text file becomes text it can read. The agent
-  never touches the file itself.
+  never touches the file itself. Attach files in the chat panel (button, drag and drop, or
+  paste); the Agent page lists them with their table names and the column that dates each
+  table's rows, which is yours to set.
 
 - **The scheduler.** `brrr run` fetches sources as they come due, refreshes prices and
   settles the book at set New York times on weekdays, and runs agent cycles if you turn them
