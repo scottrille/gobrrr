@@ -20,7 +20,8 @@ CSV = b"""Date,Ticker,EPS Surprise %,select,2024 est
 
 def make_xlsx(sheets: dict[str, list[list]]) -> bytes:
     book = openpyxl.Workbook()
-    book.remove(book.active)
+    for blank in list(book.worksheets):
+        book.remove(blank)
     for title, rows in sheets.items():
         sheet = book.create_sheet(title)
         for row in rows:
