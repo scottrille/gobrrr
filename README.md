@@ -127,9 +127,10 @@ Open http://localhost:8377. It listens on this machine only.
 - **The book**: every bet, realized profit over time, and price charts with entries and exits.
 - **Agent**: its journal and runs, a button to run a cycle now, and the settings.
 
-The evidence strip on each hypothesis plots mean return over SPY on one axis around zero:
-a hollow circle for the backtest in sample, a ring for the held-out backtest, and a solid
-diamond for live bets. When the diamond sits with the ring, live results agree with history.
+The evidence strip on each hypothesis plots average return per trade on one axis around
+zero: a small grey circle for SPY on the same bets, a bold circle for the backtest over the
+whole history, and a solid diamond for live bets. The line between the circles is the edge
+over SPY. Hovering a mark shows its value.
 
 `make help` lists every target. `make check` is what CI runs.
 

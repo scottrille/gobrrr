@@ -1,5 +1,7 @@
 // Formatting and small pure helpers. Kept free of React so they can be tested directly.
 
+import type { Stats } from "./api";
+
 const MINUS = "−";
 
 export function percent(value: number | null | undefined, digits = 2): string {
@@ -115,4 +117,49 @@ export function linePoints(values: number[], width: number, height: number, pad 
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(" ");
+}
+
+/** What the same bets returned on SPY: the comparison every result is held against. */
+export function benchmarkReturn(stats: Stats | null | undefined): number | undefined {
+  if (!stats?.trades || stats.mean_return === undefined || stats.mean_excess === undefined) {
+    return undefined;
+  }
+  return stats.mean_return - stats.mean_excess;
+}
+
+export interface StripMark {
+  key: "spy" | "backtest" | "live";
+  value: number;
+  /** What hovering the mark says. */
+  tip: string;
+}
+
+/** The marks an evidence strip draws, each with the sentence shown on hover. */
+export function stripMarks(backtest?: Stats | null, forward?: Stats | null): StripMark[] {
+  const marks: StripMark[] = [];
+  const spy = benchmarkReturn(backtest);
+  if (backtest && spy !== undefined && backtest.mean_return !== undefined) {
+    marks.push({
+      key: "spy",
+      value: spy,
+      tip: `SPY, same bets in the backtest: ${percent(spy)} a trade`,
+    });
+    marks.push({
+      key: "backtest",
+      value: backtest.mean_return,
+      tip:
+        `Backtest: ${percent(backtest.mean_return)} a trade over ` +
+        `${count(backtest.trades, "trade")}, ${percent(backtest.mean_excess)} against SPY`,
+    });
+  }
+  if (forward?.trades && forward.mean_return !== undefined) {
+    marks.push({
+      key: "live",
+      value: forward.mean_return,
+      tip:
+        `Live bets: ${percent(forward.mean_return)} a bet over ` +
+        `${count(forward.trades, "closed bet")}, ${percent(forward.mean_excess)} against SPY`,
+    });
+  }
+  return marks;
 }

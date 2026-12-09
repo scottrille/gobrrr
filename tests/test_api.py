@@ -208,6 +208,8 @@ def test_hypothesis_study_and_bet_flow(client, market_data):
     )
     assert card["forward"] == {"trades": 0, "dates": 0}
     assert card["backtest"]["out_of_sample"]["trades"] == 5
+    whole = card["backtest"]["all"]
+    assert whole["trades"] == card["backtest"]["in_sample"]["trades"] + 5
     assert detail["forward"] == {"trades": 0, "dates": 0}
 
 

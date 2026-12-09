@@ -53,10 +53,7 @@ export function Ledger({ hypotheses }: { hypotheses: Hypothesis[] }) {
       </Empty>
     );
   }
-  const scale = sharedScale(
-    hypotheses,
-    hypotheses.map((h) => ({ inSample: h.backtest?.in_sample, outOfSample: h.backtest?.out_of_sample })),
-  );
+  const scale = sharedScale(hypotheses);
   const order = { active: 0, idea: 1, paused: 2, rejected: 3 } as const;
   const rows = [...hypotheses].sort((a, b) => order[a.status] - order[b.status] || b.id - a.id);
   return (
@@ -77,11 +74,7 @@ export function Ledger({ hypotheses }: { hypotheses: Hypothesis[] }) {
             </p>
             <EvidenceStrip
               scale={scale}
-              evidence={{
-                inSample: h.backtest?.in_sample,
-                outOfSample: h.backtest?.out_of_sample,
-                forward: h.forward,
-              }}
+              evidence={{ backtest: h.backtest?.all, forward: h.forward }}
             />
             <p className="ledger-forward">
               {h.forward && h.forward.trades > 0 ? (

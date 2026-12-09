@@ -331,20 +331,42 @@ small {
   stroke: var(--ink);
   stroke-width: 1.5;
 }
-.strip-drift {
+.strip-edge {
   stroke: var(--ink);
   stroke-width: 1.5;
-  stroke-dasharray: 2 3;
 }
-.strip-in {
+.strip-spy {
   fill: var(--paper);
   stroke: var(--muted);
   stroke-width: 1.5;
 }
-.strip-out {
+.strip-backtest {
   fill: var(--paper);
   stroke: var(--ink);
   stroke-width: 2.5;
+}
+.strip-hit {
+  fill: transparent;
+  cursor: help;
+}
+.strip-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+.strip-tip {
+  position: absolute;
+  z-index: 2;
+  top: 100%;
+  left: 0;
+  width: max-content;
+  max-width: 22rem;
+  padding: 0.25rem 0.5rem;
+  background: var(--ink);
+  color: var(--paper);
+  font-size: 0.82rem;
+  line-height: 1.35;
+  pointer-events: none;
 }
 .strip-fwd.gain {
   fill: var(--gain);
@@ -369,11 +391,11 @@ small {
   margin-right: 0.3rem;
   vertical-align: -0.02em;
 }
-.key-in {
+.key-spy {
   border: 1.5px solid var(--muted);
   border-radius: 50%;
 }
-.key-out {
+.key-backtest {
   border: 2.5px solid var(--ink);
   border-radius: 50%;
 }

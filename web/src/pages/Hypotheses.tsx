@@ -11,6 +11,7 @@ import {
   Empty,
   EvidenceKey,
   EvidenceStrip,
+  evidenceValues,
   Failure,
   GradeTag,
   Money,
@@ -166,8 +167,9 @@ function StudyTable({ result, forward }: { result: StudyResult; forward?: Stats 
           </tr>
         </thead>
         <tbody>
-          <StatRow label="In sample" stats={result.in_sample} />
-          <StatRow label={`Held out (from ${result.holdout_start})`} stats={result.out_of_sample} />
+          <StatRow label="Whole backtest" stats={result.all} />
+          <StatRow label={`Earlier part (before ${result.holdout_start})`} stats={result.in_sample} />
+          <StatRow label={`Later part (from ${result.holdout_start})`} stats={result.out_of_sample} />
           {forward && forward.trades > 0 && <StatRow label="Live bets" stats={forward} />}
           {Object.entries(result.by_year).map(([year, stats]) => (
             <StatRow key={year} label={year} stats={stats} />
@@ -211,12 +213,8 @@ export function HypothesisPage({ id, onChange }: { id: string; onChange: () => v
   );
   const latest = current[current.length - 1]?.result;
   const forward = h.forward ?? undefined;
-  const evidence = { inSample: latest?.in_sample, outOfSample: latest?.out_of_sample, forward };
-  const scale = evidenceScale([
-    latest?.in_sample.mean_excess,
-    latest?.out_of_sample.mean_excess,
-    forward?.mean_excess,
-  ]);
+  const evidence = { backtest: latest?.all, forward };
+  const scale = evidenceScale(evidenceValues(evidence));
 
   return (
     <>
@@ -241,6 +239,11 @@ export function HypothesisPage({ id, onChange }: { id: string; onChange: () => v
         {latest ? (
           <>
             <StudyTable result={latest} forward={forward} />
+            <p className="quiet">
+              The grade asks more than a good average. The history is cut at {latest.holdout_start},
+              and the later part has to beat SPY on its own and point the same way as the earlier
+              part. An edge that shows in only one stretch of years is more likely luck.
+            </p>
             {latest.flags.length > 0 && (
               <ul className="flags">
                 {latest.flags.map((flag) => (
