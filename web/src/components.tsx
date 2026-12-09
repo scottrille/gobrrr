@@ -1,6 +1,14 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { Grade, Hypothesis, Stats } from "./api";
-import { axisPosition, evidenceScale, linePoints, percent, tone } from "./format";
+import {
+  axisPosition,
+  evidenceScale,
+  linePoints,
+  percent,
+  stripMarks,
+  tone,
+  type StripMark,
+} from "./format";
 
 // ---------------------------------------------------------------- the evidence strip
 
@@ -13,67 +21,82 @@ function x(value: number, scale: number): number {
 }
 
 export interface Evidence {
-  inSample?: Stats;
-  outOfSample?: Stats;
-  forward?: Stats;
-}
-
-/** Mean excess returns a strip can show, for working out a shared scale. */
-export function evidenceValues(evidence: Evidence): Array<number | undefined> {
-  return [
-    evidence.inSample?.mean_excess,
-    evidence.outOfSample?.mean_excess,
-    evidence.forward?.mean_excess,
-  ];
+  /** The backtest over the whole price history. */
+  backtest?: Stats | null;
+  /** What closed bets have actually done. */
+  forward?: Stats | null;
 }
 
 /**
- * Where the evidence for a hypothesis sits around zero: the backtest shaped on history
- * (hollow), the backtest on held-out history (ring), and what its bets have actually done
- * (solid). When the solid mark sits with the ring, forward results agree with the backtest.
+ * Average return per trade on one axis around zero: what SPY returned on the same bets
+ * (small grey circle), what the hypothesis returned in its backtest over the whole history
+ * (bold circle), and what its closed bets have returned (diamond). The line between the two
+ * circles is the hypothesis's edge over SPY. Hovering a mark shows its value.
  */
 export function EvidenceStrip({ evidence, scale }: { evidence: Evidence; scale: number }) {
+  const [hovered, setHovered] = useState<StripMark["key"] | null>(null);
   const middle = STRIP_HEIGHT / 2;
-  const marks = [
-    { key: "in", stats: evidence.inSample, label: "in sample" },
-    { key: "out", stats: evidence.outOfSample, label: "out of sample" },
-    { key: "fwd", stats: evidence.forward, label: "forward" },
-  ].filter((mark) => mark.stats?.mean_excess !== undefined && mark.stats.trades > 0);
-  const out = evidence.outOfSample?.trades ? evidence.outOfSample.mean_excess : undefined;
-  const forward = evidence.forward?.trades ? evidence.forward.mean_excess : undefined;
-  const summary = marks.length
-    ? marks.map((m) => `${m.label} ${percent(m.stats?.mean_excess)}`).join(", ")
-    : "no evidence yet";
+  const marks = stripMarks(evidence.backtest, evidence.forward);
+  const at = (key: StripMark["key"]) => marks.find((mark) => mark.key === key);
+  const spy = at("spy");
+  const backtest = at("backtest");
+  const summary = marks.length ? marks.map((mark) => mark.tip).join(". ") : "No evidence yet";
+  const tip = marks.find((mark) => mark.key === hovered)?.tip;
 
   return (
-    <svg
-      className="strip"
-      width={STRIP_WIDTH}
-      height={STRIP_HEIGHT}
-      viewBox={`0 0 ${STRIP_WIDTH} ${STRIP_HEIGHT}`}
-      role="img"
-      aria-label={`Mean excess return over SPY: ${summary}`}
-    >
-      <line className="strip-axis" x1={STRIP_PAD} x2={STRIP_WIDTH - STRIP_PAD} y1={middle} y2={middle} />
-      <line className="strip-zero" x1={STRIP_WIDTH / 2} x2={STRIP_WIDTH / 2} y1={4} y2={STRIP_HEIGHT - 4} />
-      {out !== undefined && forward !== undefined && (
-        <line className="strip-drift" x1={x(out, scale)} x2={x(forward, scale)} y1={middle} y2={middle} />
+    <span className="strip-wrap">
+      <svg
+        className="strip"
+        width={STRIP_WIDTH}
+        height={STRIP_HEIGHT}
+        viewBox={`0 0 ${STRIP_WIDTH} ${STRIP_HEIGHT}`}
+        role="img"
+        aria-label={summary}
+      >
+        <line className="strip-axis" x1={STRIP_PAD} x2={STRIP_WIDTH - STRIP_PAD} y1={middle} y2={middle} />
+        <line className="strip-zero" x1={STRIP_WIDTH / 2} x2={STRIP_WIDTH / 2} y1={4} y2={STRIP_HEIGHT - 4} />
+        {spy && backtest && (
+          <line
+            className="strip-edge"
+            x1={x(spy.value, scale)}
+            x2={x(backtest.value, scale)}
+            y1={middle}
+            y2={middle}
+          />
+        )}
+        {marks.map((mark) => {
+          const cx = x(mark.value, scale);
+          return (
+            <g
+              key={mark.key}
+              className="strip-mark"
+              onMouseEnter={() => setHovered(mark.key)}
+              onMouseLeave={() => setHovered(null)}
+            >
+              {mark.key === "spy" && <circle className="strip-spy" cx={cx} cy={middle} r={4} />}
+              {mark.key === "backtest" && <circle className="strip-backtest" cx={cx} cy={middle} r={5.5} />}
+              {mark.key === "live" && (
+                <rect
+                  className={`strip-fwd ${tone(mark.value)}`}
+                  x={cx - 4.5}
+                  y={middle - 4.5}
+                  width={9}
+                  height={9}
+                  transform={`rotate(45 ${cx} ${middle})`}
+                />
+              )}
+              {/* A larger invisible target, so a mark is easy to hover. */}
+              <circle className="strip-hit" cx={cx} cy={middle} r={9} />
+            </g>
+          );
+        })}
+      </svg>
+      {tip && (
+        <span className="strip-tip" role="tooltip">
+          {tip}
+        </span>
       )}
-      {evidence.inSample?.trades && evidence.inSample.mean_excess !== undefined ? (
-        <circle className="strip-in" cx={x(evidence.inSample.mean_excess, scale)} cy={middle} r={4} />
-      ) : null}
-      {out !== undefined && <circle className="strip-out" cx={x(out, scale)} cy={middle} r={5.5} />}
-      {forward !== undefined && (
-        <rect
-          className={`strip-fwd ${tone(forward)}`}
-          x={x(forward, scale) - 4.5}
-          y={middle - 4.5}
-          width={9}
-          height={9}
-          transform={`rotate(45 ${x(forward, scale)} ${middle})`}
-        />
-      )}
-    </svg>
+    </span>
   );
 }
 
@@ -81,27 +104,31 @@ export function EvidenceKey({ scale }: { scale: number }) {
   return (
     <p className="strip-key">
       <span>
-        <i className="key-in" /> backtest, in sample
+        <i className="key-spy" /> SPY on the same bets
       </span>
       <span>
-        <i className="key-out" /> backtest, held out
+        <i className="key-backtest" /> backtest, whole history
       </span>
       <span>
         <i className="key-fwd" /> live bets
       </span>
       <span className="quiet">
-        mean return over SPY, axis from {percent(-scale, 1)} to {percent(scale, 1)}
+        average return per trade, axis from {percent(-scale, 1)} to {percent(scale, 1)}
       </span>
     </p>
   );
 }
 
+/** The scale one strip needs. */
+export function evidenceValues(evidence: Evidence): Array<number | undefined> {
+  return stripMarks(evidence.backtest, evidence.forward).map((mark) => mark.value);
+}
+
 /** The scale shared by every strip in a list, so rows can be compared by eye. */
-export function sharedScale(hypotheses: Hypothesis[], extra: Evidence[] = []): number {
-  return evidenceScale([
-    ...hypotheses.map((h) => h.forward?.mean_excess),
-    ...extra.flatMap(evidenceValues),
-  ]);
+export function sharedScale(hypotheses: Hypothesis[]): number {
+  return evidenceScale(
+    hypotheses.flatMap((h) => evidenceValues({ backtest: h.backtest?.all, forward: h.forward })),
+  );
 }
 
 // --------------------------------------------------------------------- small pieces

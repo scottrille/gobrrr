@@ -55,7 +55,7 @@ export interface Hypothesis {
   updated_at: string;
   studies: number;
   latest_grade: Grade | null;
-  backtest?: { in_sample: Stats; out_of_sample: Stats } | null;
+  backtest?: { all: Stats; in_sample: Stats; out_of_sample: Stats } | null;
   forward?: Stats;
   open?: number;
   pending?: number;

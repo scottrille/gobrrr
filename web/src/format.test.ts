@@ -10,6 +10,8 @@ import {
   linePoints,
   percent,
   safeUrl,
+  stripMarks,
+  benchmarkReturn,
   tone,
 } from "./format";
 
@@ -127,5 +129,30 @@ describe("uploaded files", () => {
     expect(fileSummary({ problem: "it is not text", text_chars: 9, tables: [table("x", 1, 1)] })).toBe(
       "Kept, but the agent cannot read it: it is not text.",
     );
+  });
+});
+
+describe("the evidence strip's marks", () => {
+  const backtest = { trades: 266, dates: 200, mean_return: 0.012, mean_excess: 0.004 };
+  const live = { trades: 1, dates: 1, mean_return: -0.02, mean_excess: -0.03 };
+
+  it("places SPY where the same bets on SPY came out", () => {
+    expect(benchmarkReturn(backtest)).toBeCloseTo(0.008);
+    expect(benchmarkReturn({ trades: 0, dates: 0 })).toBeUndefined();
+    expect(benchmarkReturn(undefined)).toBeUndefined();
+  });
+
+  it("gives each mark its value and the sentence shown on hover", () => {
+    const marks = stripMarks(backtest, live);
+    expect(marks.map((m) => m.key)).toEqual(["spy", "backtest", "live"]);
+    expect(marks.map((m) => m.value)).toEqual([expect.closeTo(0.008), 0.012, -0.02]);
+    expect(marks[0]?.tip).toBe("SPY, same bets in the backtest: +0.80% a trade");
+    expect(marks[1]?.tip).toBe("Backtest: +1.20% a trade over 266 trades, +0.40% against SPY");
+    expect(marks[2]?.tip).toBe(`Live bets: ${MINUS}2.00% a bet over 1 closed bet, ${MINUS}3.00% against SPY`);
+  });
+
+  it("draws nothing for a study with no trades or a book with no closed bets", () => {
+    expect(stripMarks({ trades: 0, dates: 0 }, { trades: 0, dates: 0 })).toEqual([]);
+    expect(stripMarks(undefined, live).map((m) => m.key)).toEqual(["live"]);
   });
 });

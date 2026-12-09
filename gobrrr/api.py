@@ -306,8 +306,8 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
         return result
 
     def _backtests(state) -> dict[int, dict[str, Any]]:
-        """In-sample and held-out results of each hypothesis's latest study of its current
-        definition, for the evidence strip."""
+        """Results of each hypothesis's latest study of its current definition, for the
+        evidence strip: the whole history, and its earlier and later parts."""
         found: dict[int, dict[str, Any]] = {}
         for row in db.rows(
             state,
@@ -316,6 +316,7 @@ def create_app(spawn: Callable[[Callable[[], Any]], None] | None = None) -> Fast
             "AND s.horizon = h.horizon AND s.entry = h.entry ORDER BY s.id",
         ):
             found[row["hypothesis_id"]] = {
+                "all": row["result"]["all"],
                 "in_sample": row["result"]["in_sample"],
                 "out_of_sample": row["result"]["out_of_sample"],
             }
