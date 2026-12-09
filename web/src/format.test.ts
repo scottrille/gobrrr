@@ -137,7 +137,7 @@ describe("the evidence strip's marks", () => {
   const live = { trades: 1, dates: 1, mean_return: -0.02, mean_excess: -0.03 };
 
   it("places SPY where the same bets on SPY came out", () => {
-    expect(benchmarkReturn(backtest)).toBeCloseTo(0.008);
+    expect(benchmarkReturn(backtest)).toBeCloseTo(0.008, 6);
     expect(benchmarkReturn({ trades: 0, dates: 0 })).toBeUndefined();
     expect(benchmarkReturn(undefined)).toBeUndefined();
   });
