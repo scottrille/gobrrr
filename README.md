@@ -151,3 +151,7 @@ over SPY. Hovering a mark shows its value.
 
 The price history has known gaps (survivorship, no dividend adjustment). They are listed in
 `CLAUDE.md` under "Honest backtests".
+
+## License
+
+MIT; see `LICENSE`.
