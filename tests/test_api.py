@@ -136,7 +136,7 @@ def test_no_cross_origin_permission_is_ever_given(client):
 
 def test_unexpected_errors_do_not_leak_details(client, monkeypatch):
     def explode(*args, **kwargs):
-        raise KeyError("secret internal detail /home/scott/x")
+        raise KeyError("secret internal detail /home/x")
 
     monkeypatch.setattr(hypotheses, "listing", explode)
     response = client.get("/api/overview")
